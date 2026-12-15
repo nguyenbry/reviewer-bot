@@ -1,0 +1,8 @@
+/review-bot
+/reviewer-bot
+.env*
+!.env.example
+prompts/*
+!prompts/*.example.md
+.DS_Store
+coverage.out

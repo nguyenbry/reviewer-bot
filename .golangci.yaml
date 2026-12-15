@@ -1,0 +1,101 @@
+---
+run:
+  relative-path-mode: gomod
+formatters:
+  # goimports is not enabled here because x/tools/imports runs `go env` per
+  # file. gci and gofumpt already enforce import ordering and formatting; the
+  # fmt recipe in the justfile runs goimports separately to fix missing/unused
+  # imports.
+  enable:
+    - gci
+    - gofumpt
+  settings:
+    gofumpt:
+      module-path: github.com/nguyenbry/reviewer-bot
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/nguyenbry/reviewer-bot)
+linters:
+  settings:
+    gocritic:
+      # Only ruleguard, which runs the repo's own rules in lintrules/rules.go.
+      disable-all: true
+      enabled-checks:
+        - ruleguard
+      settings:
+        ruleguard:
+          rules: "${base-path}/lintrules/rules.go"
+          # A broken rule file must fail the run, not skip its rules quietly.
+          failOn: all
+    # Only G115, integer narrowing: check every narrowing conversion against
+    # the target range, or write the proof at the site as
+    # `//nolint:gosec // G115: <why the range holds>`.
+    gosec:
+      includes:
+        - G115
+    nolintlint:
+      allow-unused: false
+      require-explanation: true
+      require-specific: true
+    exhaustruct_v5:
+      allow-empty: true
+      # Stdlib / SDK structs designed for partial initialization — don't force every field.
+      # NB: exhaustruct_v5 renamed the old `exclude:` key to `ignore-patterns:`
+      # (and `include:` -> `enforce-patterns:`). The old key is silently dropped
+      # by `golangci-lint run` — only `golangci-lint config verify` catches it.
+      ignore-patterns:
+        - '^net/http\.Client$'
+        - '^net/http\.Response$'
+        - '^crypto/tls\.Config$'
+        - '^syscall\.SysProcAttr$'
+        - '^charm\.land/log/v2\.Options$'
+        - '^charm\.land/bubbletea/v2\.(Key|KeyPressMsg|KeyReleaseMsg|View)$'
+    mnd:
+      # Only flag a bare number passed straight into a function call — the case
+      # this catches is a timeout, permission mode, or limit with no name
+      # attached. Scoped narrowly so ordinary arithmetic stays readable.
+      checks:
+        - argument
+      ignored-numbers:
+        - '0'
+        - '1'
+        - '2'
+        - '-1'
+      ignored-files:
+        - '.*_test\.go'
+  enable:
+    - err113
+    - errcheck
+    - errorlint
+    - exhaustive
+    - exhaustruct_v5
+    - forcetypeassert
+    - gocritic
+    - gosec
+    - govet
+    - ineffassign
+    - mnd
+    - nolintlint
+    - perfsprint
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - wastedassign
+  exclusions:
+    rules:
+      # A bare number that multiplies a time-duration constant IS named — the
+      # constant names it (6 * time.Hour reads as six hours). mnd has no option
+      # to exempt this, so match the source line: a numeric literal next to a
+      # `* time.<Unit>` (either operand order).
+      - linters:
+          - mnd
+        source: '(\*\s*time\.(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)|time\.(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)\s*\*)'
+      # A test narrows literals and fixture sizes it writes itself. G115 is for
+      # values that reach the program from outside.
+      - linters:
+          - gosec
+        path: _test\.go
+version: "2"
