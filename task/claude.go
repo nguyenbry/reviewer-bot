@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/nguyenbry/reviewer-bot/trigger"
@@ -18,14 +17,8 @@ const (
 	claudeEffort = "xhigh"
 )
 
-var (
-	// ErrEmptyPromptFile reports a missing prompt file path.
-	ErrEmptyPromptFile = errors.New("prompt file path is required")
-	// ErrEmptyPrompt reports a prompt file containing only whitespace.
-	ErrEmptyPrompt = errors.New("prompt file is empty")
-	// ErrClaudeResult reports a Claude stream-json result event with is_error=true.
-	ErrClaudeResult = errors.New("claude reported error")
-)
+// ErrClaudeResult reports a Claude stream-json result event with is_error=true.
+var ErrClaudeResult = errors.New("claude reported error")
 
 // ClaudeRunner runs `claude -p --dangerously-skip-permissions --model
 // claude-opus-5-5 --effort xhigh --output-format stream-json --verbose
@@ -80,7 +73,7 @@ func (r *ClaudeRunner) Available(ctx context.Context) error {
 // status lines for emit (when non-nil) and inspected for result errors; a
 // bounded stderr snippet is captured to explain non-zero exits.
 func (r *ClaudeRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error {
-	prompt, err := r.buildPrompt(pr)
+	prompt, err := buildReviewPrompt(r.promptFile, r.RunningInString(), pr)
 	if err != nil {
 		return err
 	}
@@ -135,30 +128,6 @@ func (r *ClaudeRunner) Run(ctx context.Context, pr trigger.PullRequest, emit fun
 		return ErrClaudeResult
 	}
 	return nil
-}
-
-func (r *ClaudeRunner) buildPrompt(pr trigger.PullRequest) (string, error) {
-	return buildReviewPrompt(r.promptFile, r.RunningInString(), pr)
-}
-
-func buildReviewPrompt(promptFile, runningIn string, pr trigger.PullRequest) (string, error) {
-	msg, err := readPromptMessage(promptFile)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("The PR number is %d. You're running in the `%s` mode. %s", pr.Number(), runningIn, msg), nil
-}
-
-func readPromptMessage(path string) (string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read prompt file %q: %w", path, err)
-	}
-	msg := strings.TrimSpace(string(raw))
-	if msg == "" {
-		return "", fmt.Errorf("%q: %w", path, ErrEmptyPrompt)
-	}
-	return msg, nil
 }
 
 type claudeStreamEnvelope struct {
