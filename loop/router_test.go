@@ -188,3 +188,22 @@ func TestLoopWithRouterAssignsModelPerTask(t *testing.T) {
 		t.Fatalf("unexpected model assignment: %v", modelByPR)
 	}
 }
+
+func TestWeightedRouterShares(t *testing.T) {
+	t.Parallel()
+
+	router, err := NewWeightedRouter(
+		WeightedOption{Runner: namedRunner{model: "a", fn: nil}, Weight: 4},
+		WeightedOption{Runner: namedRunner{model: "b", fn: nil}, Weight: 12},
+	)
+	if err != nil {
+		t.Fatalf("NewWeightedRouter: %v", err)
+	}
+	shares := router.Shares()
+	if len(shares) != 2 || shares[0].String() != "1/4 a" || shares[1].String() != "3/4 b" {
+		t.Fatalf("Shares() = %v, want 1/4 a and 3/4 b", shares)
+	}
+	if got := shares[1].Fraction(); got != 0.75 {
+		t.Errorf("Fraction() = %v, want 0.75", got)
+	}
+}

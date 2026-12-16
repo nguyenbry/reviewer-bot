@@ -64,6 +64,9 @@ func (s span) Duration(now time.Time) time.Duration {
 	return max(0, now.Sub(s.startedAt))
 }
 
+// FinishedAt returns when the work ended, or the zero time before that.
+func (s span) FinishedAt() time.Time { return s.finishedAt }
+
 func (s span) started() bool  { return !s.startedAt.IsZero() }
 func (s span) finished() bool { return !s.finishedAt.IsZero() }
 
@@ -147,6 +150,9 @@ func (t Task) Status() Status {
 // Duration returns the time from the first run starting to the last one
 // finishing (using now while any run is going), or zero while still pending.
 func (t Task) Duration(now time.Time) time.Duration { return t.span().Duration(now) }
+
+// FinishedAt returns when the last run ended, or the zero time before that.
+func (t Task) FinishedAt() time.Time { return t.span().FinishedAt() }
 
 // span covers every run. It is finished only when all of them are.
 func (t Task) span() span {

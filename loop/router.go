@@ -84,12 +84,34 @@ func (r *WeightedRouter) Select(_ trigger.PullRequest) Runner {
 	return r.entries[len(r.entries)-1].Runner
 }
 
+// Share is how often a WeightedRouter picks one model.
+type Share struct {
+	Model  string
+	Weight int
+	Total  int
+}
+
+// Fraction returns the share as a number from 0 to 1.
+func (s Share) Fraction() float64 { return float64(s.Weight) / float64(s.Total) }
+
+// String returns the share as a label, e.g. "2/3 gemini-4-neon-xhigh".
+func (s Share) String() string { return fmt.Sprintf("%d/%d %s", s.Weight, s.Total, s.Model) }
+
+// Shares returns each model's share of the picks, in entry order.
+func (r *WeightedRouter) Shares() []Share {
+	shares := make([]Share, 0, len(r.entries))
+	for _, entry := range r.entries {
+		shares = append(shares, Share{Model: entry.Runner.Model(), Weight: entry.Weight, Total: r.totalWeight})
+	}
+	return shares
+}
+
 // Summary returns a concise label showing each model and its weight share,
 // e.g. "2/3 gemini-4-neon-xhigh · 1/3 claude-opus-5-5".
 func (r *WeightedRouter) Summary() string {
 	parts := make([]string, 0, len(r.entries))
-	for _, entry := range r.entries {
-		parts = append(parts, fmt.Sprintf("%d/%d %s", entry.Weight, r.totalWeight, entry.Runner.Model()))
+	for _, share := range r.Shares() {
+		parts = append(parts, share.String())
 	}
 	return strings.Join(parts, " · ")
 }
