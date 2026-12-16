@@ -14,7 +14,7 @@ Owns all GitHub polling and PR readiness detection (lightweight GitHub REST clie
 
 ### Tasks & Command Abstraction (`task/`)
 
-A task is a single local process execution kicked off for a triggered PR.
+A task is kicked off for a triggered PR and runs one local process per prompt file.
 
 - **Command-agnostic runner interface:** Consumers depend on `loop.Runner` (`Model() string` and `Run(ctx, trigger.PullRequest, prompt.File, emit func(string)) error`) and `loop.Router` (`Select(trigger.PullRequest) Runner`). Multiple implementers plug in without changing the loop or queue. Each runner also exposes `RunningInString() string` (injected into prompts as `The PR number is <pr-number>. You're running in the \`<mode>\` mode. <message>`) and `Available(ctx) error` for startup probing.
 - **Prompt files (`prompt/`):** `prompt.Open` checks a file at startup, and `prompt.File.Render` reads its text again for every run, replaces every `{{repo}}` with the pull request's `owner/repo`, and adds the PR number and mode. The loop passes the file into each run, so runners hold no prompt of their own.
@@ -56,19 +56,20 @@ A task is a single local process execution kicked off for a triggered PR.
   - `GITHUB_TOKEN` — GitHub PAT (read only from env)
   - `GITHUB_REPOS` — comma-separated `owner/repo` list to watch
   - `POLL_INTERVAL_SECONDS` — GitHub polling interval in seconds
-  - `MAX_CONCURRENCY` — maximum concurrent running tasks
-  - `TASK_TIMEOUT_SECONDS` — per-task execution timeout in seconds
+  - `MAX_CONCURRENCY` — maximum concurrent running tasks (a task with two prompts runs two processes)
+  - `TASK_TIMEOUT_SECONDS` — execution timeout in seconds for each run
   - `CLAUDE_PROMPT_FILE` — path to the prompt markdown file read by the AI runners (copy `prompts/review.example.md` to a local gitignored file such as `prompts/claude.md`)
+- Optional `CLAUDE_PROMPT_FILE_2` — a second prompt file. Every task then runs both prompts at once, each on a separately picked model.
 - Optional model weight overrides (default `2`, `1`, `1`; set any to `0` to disable that model; setting all three to `0` fails fast on startup):
   - `AGY_WEIGHT` — relative weight for `AgyRunner` (`gemini-4-neon-xhigh`)
   - `CLAUDE_WEIGHT` — relative weight for `ClaudeRunner` (`claude-opus-5-5`)
   - `CODEX_WEIGHT` — relative weight for `CodexRunner` (`gpt-6.3-astra`)
 - Bubble Tea v2 + Lip Gloss v2 alt-screen TUI wired with `trigger.Poller`, `loop.WeightedRouter` (`task.AgyRunner` + `task.ClaudeRunner` + `task.CodexRunner`), `loop.Loop`, and Charm `log/v2` pretty logs.
-- Displays the active model split in the header, task counts, live task rows (status badge, PR ref, color-coded model badge, elapsed duration, error detail), a poll error banner (auto-cleared on recovery), and a live pretty log panel (including the selected `model` on each task event).
+- Displays the active model split in the header, task counts, live task rows (status badge, PR ref, color-coded model badge, elapsed duration, error detail, and with two prompts a nested row per run), a poll error banner (auto-cleared on recovery), and a live pretty log panel (including the selected `model` on each task event).
 - Interactive PR picker (`p`): fetches the latest 20 open PRs across watched repos via `Poller.ListRecent` without mutating poller state, lets you multi-select with `space` (or `a` for all/none), and submits the selection on `enter` into `Loop.Enqueue` so the normal FIFO queue, `MAX_CONCURRENCY` cap, and active idempotency deduplication apply.
 
 ### Ephemeral Trailing Output per Running Task
 
 - Each run in progress maintains a fixed 5-line (`loop.MaxTrailingOutputLines`) mutex-guarded ring buffer with ANSI stripping and non-blocking coalesced notifications (`atomic.Bool` dirty flag + buffered channel), so child process stdout pipes never backpressure on TUI rendering.
 - `task.lineWriter` splits stdout on `\n`, caps per-line memory at 128 KiB, and discards oversized line tails straight to `\n` so large tool outputs can never stall a child process.
-- The TUI renders up to 5 dim, width-truncated trailing lines (`  │ ...`) beneath each `Running` task and clears them automatically when the task transitions to `Success` or `Error`.
+- The TUI renders up to 5 dim, width-truncated trailing lines beneath each run in progress and clears them when that run ends. When the panel is short, runs share the rows left after every running task's own rows.

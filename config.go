@@ -24,15 +24,15 @@ var (
 )
 
 type appConfig struct {
-	githubToken      string
-	repos            []trigger.Repo
-	pollInterval     time.Duration
-	maxConcurrency   int
-	taskTimeout      time.Duration
-	claudePromptFile string
-	agyWeight        int
-	claudeWeight     int
-	codexWeight      int
+	githubToken    string
+	repos          []trigger.Repo
+	pollInterval   time.Duration
+	maxConcurrency int
+	taskTimeout    time.Duration
+	promptFiles    []string
+	agyWeight      int
+	claudeWeight   int
+	codexWeight    int
 }
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
@@ -81,6 +81,10 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	promptFiles := []string{promptFile}
+	if second := strings.TrimSpace(getenv("CLAUDE_PROMPT_FILE_2")); second != "" {
+		promptFiles = append(promptFiles, second)
+	}
 
 	weightErrs := 0
 	agyWeight, err := optionalNonNegativeIntEnv(getenv, "AGY_WEIGHT", defaultAgyWeight)
@@ -107,15 +111,15 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 	}
 
 	return appConfig{
-		githubToken:      token,
-		repos:            repos,
-		pollInterval:     time.Duration(pollSecs) * time.Second,
-		maxConcurrency:   maxConcur,
-		taskTimeout:      time.Duration(timeoutSecs) * time.Second,
-		claudePromptFile: promptFile,
-		agyWeight:        agyWeight,
-		claudeWeight:     claudeWeight,
-		codexWeight:      codexWeight,
+		githubToken:    token,
+		repos:          repos,
+		pollInterval:   time.Duration(pollSecs) * time.Second,
+		maxConcurrency: maxConcur,
+		taskTimeout:    time.Duration(timeoutSecs) * time.Second,
+		promptFiles:    promptFiles,
+		agyWeight:      agyWeight,
+		claudeWeight:   claudeWeight,
+		codexWeight:    codexWeight,
 	}, nil
 }
 

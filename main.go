@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -55,7 +56,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	promptFile, err := prompt.Open(cfg.claudePromptFile)
+	prompts, err := openPrompts(cfg.promptFiles)
 	if err != nil {
 		stderrLogger.Fatal("invalid prompt file", "err", err)
 	}
@@ -74,10 +75,28 @@ func main() {
 		stderrLogger.Fatal("gh preflight failed", "err", err)
 	}
 
-	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, []prompt.File{promptFile}, router.Summary(), skippedCLIs); err != nil {
+	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, prompts, router.Summary(), skippedCLIs); err != nil {
 		stderrLogger.Error("reviewer-bot exited with error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// openPrompts opens every prompt file in order, or reports all the bad ones.
+func openPrompts(paths []string) ([]prompt.File, error) {
+	files := make([]prompt.File, 0, len(paths))
+	var errs []error
+	for _, path := range paths {
+		file, err := prompt.Open(path)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		files = append(files, file)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
 // enabledRunners returns every runner whose configured weight is above 0.

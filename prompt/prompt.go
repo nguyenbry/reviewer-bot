@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/nguyenbry/reviewer-bot/trigger"
@@ -39,6 +40,9 @@ func Open(path string) (File, error) {
 	}
 	return f, nil
 }
+
+// Name returns the file's name without its directory, for display.
+func (f File) Name() string { return filepath.Base(f.path) }
 
 // String returns the path the file was opened with.
 func (f File) String() string { return f.path }

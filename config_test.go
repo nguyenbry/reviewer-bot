@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,13 +36,33 @@ func TestLoadConfigValid(t *testing.T) {
 	if len(cfg.repos) != 2 || cfg.repos[0].FullName() != "acme/api" || cfg.repos[1].FullName() != "acme/web" {
 		t.Fatalf("repos = %v", cfg.repos)
 	}
-	if cfg.pollInterval != 10*time.Second || cfg.maxConcurrency != 4 || cfg.taskTimeout != 45*time.Second || cfg.claudePromptFile != "prompts/claude.md" {
+	if cfg.pollInterval != 10*time.Second || cfg.maxConcurrency != 4 || cfg.taskTimeout != 45*time.Second || !slices.Equal(cfg.promptFiles, []string{"prompts/claude.md"}) {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if cfg.agyWeight != defaultAgyWeight || cfg.claudeWeight != defaultClaudeWeight || cfg.codexWeight != defaultCodexWeight {
 		t.Fatalf("default weights = (%d,%d,%d), want (%d,%d,%d)",
 			cfg.agyWeight, cfg.claudeWeight, cfg.codexWeight,
 			defaultAgyWeight, defaultClaudeWeight, defaultCodexWeight)
+	}
+}
+
+func TestLoadConfigSecondPromptFileIsOptional(t *testing.T) {
+	t.Parallel()
+
+	for raw, want := range map[string][]string{
+		"":                       {"prompts/claude.md"},
+		"   ":                    {"prompts/claude.md"},
+		" prompts/claude-2.md  ": {"prompts/claude.md", "prompts/claude-2.md"},
+	} {
+		env := fullTestEnv()
+		env["CLAUDE_PROMPT_FILE_2"] = raw
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("CLAUDE_PROMPT_FILE_2=%q: loadConfig() error = %v", raw, err)
+		}
+		if !slices.Equal(cfg.promptFiles, want) {
+			t.Errorf("CLAUDE_PROMPT_FILE_2=%q: promptFiles = %q, want %q", raw, cfg.promptFiles, want)
+		}
 	}
 }
 

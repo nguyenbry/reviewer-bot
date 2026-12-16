@@ -43,6 +43,21 @@ func TestNewLoggerFormatsStructuredOutput(t *testing.T) {
 	}
 }
 
+func TestOpenPromptsNamesEveryBadFile(t *testing.T) {
+	t.Parallel()
+
+	good := testPrompt(t).String()
+	files, err := openPrompts([]string{good, good})
+	if err != nil || len(files) != 2 {
+		t.Fatalf("openPrompts(good, good) = %v, %v, want both files", files, err)
+	}
+
+	_, err = openPrompts([]string{"no-such-1.md", good, "no-such-2.md"})
+	if err == nil || !strings.Contains(err.Error(), "no-such-1.md") || !strings.Contains(err.Error(), "no-such-2.md") {
+		t.Fatalf("openPrompts() error = %v, want both missing files named", err)
+	}
+}
+
 func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 	t.Parallel()
 
@@ -56,15 +71,15 @@ func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 	}
 
 	cfg := appConfig{
-		githubToken:      "pat",
-		repos:            []trigger.Repo{repo},
-		pollInterval:     time.Hour,
-		maxConcurrency:   2,
-		taskTimeout:      5 * time.Second,
-		claudePromptFile: "prompts/claude.md",
-		agyWeight:        defaultAgyWeight,
-		claudeWeight:     defaultClaudeWeight,
-		codexWeight:      defaultCodexWeight,
+		githubToken:    "pat",
+		repos:          []trigger.Repo{repo},
+		pollInterval:   time.Hour,
+		maxConcurrency: 2,
+		taskTimeout:    5 * time.Second,
+		promptFiles:    []string{"prompts/claude.md"},
+		agyWeight:      defaultAgyWeight,
+		claudeWeight:   defaultClaudeWeight,
+		codexWeight:    defaultCodexWeight,
 	}
 	src := &stubSource{
 		called: atomic.Int32{},

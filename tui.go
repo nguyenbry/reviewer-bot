@@ -30,9 +30,11 @@ const (
 	panelBorderExtra    = 2
 	taskPanelShareNum   = 2
 	taskPanelShareDen   = 3
-	outputBranchMid     = "    ├─ "
-	outputBranchEnd     = "    └─ "
-	outputBranchWidth   = 7
+	treeBranchMid       = "    ├─ "
+	treeBranchEnd       = "    └─ "
+	treeStemMid         = "    │  "
+	treeStemEnd         = "       "
+	treeBranchWidth     = 7
 	minErrorSpaceCols   = 12
 	spinnerTickInterval = 120 * time.Millisecond
 )
@@ -121,6 +123,7 @@ type tuiStyles struct {
 	modelCodex      lipgloss.Style
 	modelOther      lipgloss.Style
 	prRef           lipgloss.Style
+	promptName      lipgloss.Style
 	duration        lipgloss.Style
 	errDetail       lipgloss.Style
 	treeGutter      lipgloss.Style
@@ -229,6 +232,8 @@ func newTUIStyles() tuiStyles {
 		prRef: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("#F1F5F9")),
+		promptName: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#CBD5E1")),
 		duration: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#64748B")),
 		errDetail: lipgloss.NewStyle().
@@ -494,7 +499,11 @@ func (m *model) recordTask(t loop.Task) {
 
 // logRun logs the status that run just moved to.
 func (m *model) logRun(t loop.Task, run loop.Run) {
-	logger := m.logger.With("id", t.ID(), "pr", t.PR().String(), "model", run.Model())
+	logger := m.logger.With("id", t.ID(), "pr", t.PR().String())
+	if len(t.Runs()) > 1 {
+		logger = logger.With("prompt", run.Prompt().Name())
+	}
+	logger = logger.With("model", run.Model())
 	switch run.Status() {
 	case loop.StatusPending:
 		logger.Info("task queued")
@@ -715,64 +724,111 @@ func (m model) renderTasks(maxRows, innerWidth int) string {
 		return m.styles.emptyState.Render("Listening for pull requests to become ready...")
 	}
 
-	maxOutputCols := max(1, innerWidth-outputBranchWidth)
+	budget := newOutputBudget(m.tasks, maxRows)
 	lines := make([]string, 0, maxRows)
 	for i := len(m.tasks) - 1; i >= 0 && len(lines) < maxRows; i-- {
-		t := m.tasks[i]
-		run := t.Runs()[0]
-		lines = append(lines, m.renderTaskRow(t, run, innerWidth))
-		out := run.Output()
-		if len(out) == 0 {
-			continue
-		}
-		remaining := maxRows - len(lines)
-		if remaining <= 0 {
-			break
-		}
-		if len(out) > remaining {
-			out = out[len(out)-remaining:]
-		}
-		for idx, line := range out {
-			branch := outputBranchMid
-			textStyle := m.styles.outputLine
-			if idx == len(out)-1 {
-				branch = outputBranchEnd
-				textStyle = m.styles.outputLatest
-			}
-			lines = append(
-				lines,
-				m.styles.treeGutter.Render(branch)+textStyle.Render(truncateRunes(line, maxOutputCols)),
-			)
-		}
+		lines = append(lines, m.renderTask(m.tasks[i], innerWidth, &budget)...)
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines[:min(len(lines), maxRows)], "\n")
 }
 
-func (m model) renderTaskRow(t loop.Task, run loop.Run, innerWidth int) string {
-	var badge string
-	switch t.Status() {
-	case loop.StatusPending:
-		badge = m.styles.pendingBadge.Render("◷ PENDING")
-	case loop.StatusRunning:
-		frame := spinnerFrames[m.spinnerFrame]
-		badge = m.styles.runningBadge.Render(frame + " RUNNING")
-	case loop.StatusSuccess:
-		badge = m.styles.successBadge.Render("✓ SUCCESS")
-	case loop.StatusError:
-		badge = m.styles.failedBadge.Render("✗ ERROR  ")
+// outputBudget shares the rows left for trailing output between the runs that
+// have some, so one run's output can't push another running task off the panel.
+type outputBudget struct {
+	rows int
+	runs int
+}
+
+func newOutputBudget(tasks []loop.Task, maxRows int) outputBudget {
+	budget := outputBudget{rows: maxRows, runs: 0}
+	for _, t := range tasks {
+		if t.Status() != loop.StatusRunning {
+			continue
+		}
+		runs := t.Runs()
+		budget.rows--
+		if len(runs) > 1 {
+			budget.rows -= len(runs)
+		}
+		for _, run := range runs {
+			if len(run.Output()) > 0 {
+				budget.runs++
+			}
+		}
+	}
+	budget.rows = max(0, budget.rows)
+	return budget
+}
+
+// take hands the next run an equal share of what is left, up to want rows.
+func (b *outputBudget) take(want int) int {
+	share := (b.rows + b.runs - 1) / max(1, b.runs)
+	got := min(want, share)
+	b.rows -= got
+	b.runs--
+	return got
+}
+
+// renderTask draws a task with one run as a single row. A task with several
+// gets a row of its own, with each run and its output nested below.
+func (m model) renderTask(t loop.Task, innerWidth int, budget *outputBudget) []string {
+	runs := t.Runs()
+	prRef := m.styles.prRef.Render(t.PR().String())
+	if len(runs) == 1 {
+		run := runs[0]
+		row := m.renderStatusRow(run.Status(), prRef+m.renderModelBadge(run.Model()), run.Duration(m.now), run.Err(), innerWidth)
+		return append([]string{row}, m.renderOutput(run, "", innerWidth, budget)...)
 	}
 
-	left := badge + "  " + m.styles.prRef.Render(t.PR().String())
-	if modelName := run.Model(); modelName != "" {
-		left += "  " + m.renderModelBadge(modelName)
+	nameWidth := 0
+	for _, run := range runs {
+		nameWidth = max(nameWidth, lipgloss.Width(run.Prompt().Name()))
 	}
+	lines := []string{m.renderStatusRow(t.Status(), prRef, t.Duration(m.now), nil, innerWidth)}
+	for i, run := range runs {
+		branch, stem := treeBranchMid, treeStemMid
+		if i == len(runs)-1 {
+			branch, stem = treeBranchEnd, treeStemEnd
+		}
+		name := m.styles.promptName.Width(nameWidth).Render(run.Prompt().Name())
+		row := m.renderStatusRow(run.Status(), name+m.renderModelBadge(run.Model()), run.Duration(m.now), run.Err(), innerWidth-treeBranchWidth)
+		lines = append(lines, m.styles.treeGutter.Render(branch)+row)
+		lines = append(lines, m.renderOutput(run, stem, innerWidth, budget)...)
+	}
+	return lines
+}
+
+// renderOutput draws the latest trailing output lines that fit in budget, each
+// starting with stem.
+func (m model) renderOutput(run loop.Run, stem string, innerWidth int, budget *outputBudget) []string {
+	out := run.Output()
+	if len(out) == 0 {
+		return nil
+	}
+	out = out[len(out)-budget.take(len(out)):]
+	maxCols := max(1, innerWidth-lipgloss.Width(stem)-treeBranchWidth)
+	lines := make([]string, 0, len(out))
+	for i, line := range out {
+		branch, textStyle := treeBranchMid, m.styles.outputLine
+		if i == len(out)-1 {
+			branch, textStyle = treeBranchEnd, m.styles.outputLatest
+		}
+		lines = append(lines, m.styles.treeGutter.Render(stem+branch)+textStyle.Render(truncateRunes(line, maxCols)))
+	}
+	return lines
+}
+
+// renderStatusRow draws a status badge, the subject it describes, any error,
+// and a right-aligned duration.
+func (m model) renderStatusRow(status loop.Status, subject string, took time.Duration, err error, width int) string {
+	left := m.renderStatusBadge(status) + "  " + subject
 	var right string
-	if d := t.Duration(m.now).Round(time.Millisecond); d > 0 {
+	if d := took.Round(time.Millisecond); d > 0 {
 		right = m.styles.duration.Render(d.String())
 	}
 
-	if err := run.Err(); err != nil {
-		errSpace := innerWidth - lipgloss.Width(left) - lipgloss.Width(right) - panelInnerChrome
+	if err != nil {
+		errSpace := width - lipgloss.Width(left) - lipgloss.Width(right) - panelInnerChrome
 		if errSpace >= minErrorSpaceCols {
 			left += "  " + m.styles.errDetail.Render(truncateRunes(oneLine(err.Error()), errSpace))
 		} else {
@@ -783,19 +839,38 @@ func (m model) renderTaskRow(t loop.Task, run loop.Run, innerWidth int) string {
 	if right == "" {
 		return left
 	}
-	return spreadLine(left, right, innerWidth)
+	return spreadLine(left, right, width)
 }
 
+func (m model) renderStatusBadge(status loop.Status) string {
+	switch status {
+	case loop.StatusPending:
+		return m.styles.pendingBadge.Render("◷ PENDING")
+	case loop.StatusRunning:
+		return m.styles.runningBadge.Render(spinnerFrames[m.spinnerFrame] + " RUNNING")
+	case loop.StatusSuccess:
+		return m.styles.successBadge.Render("✓ SUCCESS")
+	case loop.StatusError:
+		return m.styles.failedBadge.Render("✗ ERROR  ")
+	}
+	return ""
+}
+
+// renderModelBadge draws a model badge with a gap before it, or nothing when
+// the model has no name.
 func (m model) renderModelBadge(modelName string) string {
+	const gap = "  "
 	switch {
+	case modelName == "":
+		return ""
 	case strings.Contains(modelName, "gemini"):
-		return m.styles.modelAgy.Render("✦ " + modelName)
+		return gap + m.styles.modelAgy.Render("✦ "+modelName)
 	case strings.Contains(modelName, "claude"):
-		return m.styles.modelClaude.Render("◆ " + modelName)
+		return gap + m.styles.modelClaude.Render("◆ "+modelName)
 	case strings.Contains(modelName, "gpt") || strings.Contains(modelName, "codex"):
-		return m.styles.modelCodex.Render("◈ " + modelName)
+		return gap + m.styles.modelCodex.Render("◈ "+modelName)
 	default:
-		return m.styles.modelOther.Render("• " + modelName)
+		return gap + m.styles.modelOther.Render("• "+modelName)
 	}
 }
 
