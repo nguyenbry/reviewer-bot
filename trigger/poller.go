@@ -282,7 +282,7 @@ func (p *Poller) fetchRecentRepoPRs(ctx context.Context, repo Repo, pageSize int
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "review-bot")
+	req.Header.Set("User-Agent", "reviewer-bot")
 
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -324,7 +324,7 @@ func (p *Poller) fetchOpenPRs(ctx context.Context, repo Repo, etag string) ([]gh
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("Authorization", "Bearer "+p.token)
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		req.Header.Set("User-Agent", "review-bot")
+		req.Header.Set("User-Agent", "reviewer-bot")
 		if page == 0 && etag != "" {
 			req.Header.Set("If-None-Match", etag)
 		}

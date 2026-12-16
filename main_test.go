@@ -35,7 +35,7 @@ func TestNewLoggerFormatsStructuredOutput(t *testing.T) {
 	logger.Info("hello world", "component", "cli")
 
 	got := buf.String()
-	for _, want := range []string{"\x1b[", "review-bot:", "INFO", "hello world", "component", "cli"} {
+	for _, want := range []string{"\x1b[", "reviewer-bot:", "INFO", "hello world", "component", "cli"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("log output %q missing %q", got, want)
 		}

@@ -1,6 +1,6 @@
 # Goal & Implementation Plan
 
-`review-bot` is a local terminal UI (TUI) that polls GitHub for pull requests becoming ready for review and runs a local command on this machine for each one, displaying all tasks and their live status in a clean, pretty interface.
+`reviewer-bot` is a local terminal UI (TUI) that polls GitHub for pull requests becoming ready for review and runs a local command on this machine for each one, displaying all tasks and their live status in a clean, pretty interface.
 
 ## Current State (Implemented)
 

@@ -148,7 +148,7 @@ func TestModelDisplaysTasksErrorsAndPrettyLogs(t *testing.T) {
 		t.Error("expected AltScreen to be enabled")
 	}
 	for _, want := range []string{
-		"review-bot",
+		"reviewer-bot",
 		"2/4 gemini-4-neon-xhigh · 1/4 claude-opus-5-5 · 1/4 gpt-6.3-astra",
 		"acme/app#17",
 		"claude-opus-5-5",

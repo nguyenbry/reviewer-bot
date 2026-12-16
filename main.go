@@ -93,7 +93,7 @@ func main() {
 	}
 
 	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, router.Summary(), skippedCLIs); err != nil {
-		stderrLogger.Error("review-bot exited with error", "err", err)
+		stderrLogger.Error("reviewer-bot exited with error", "err", err)
 		os.Exit(1)
 	}
 }
@@ -101,7 +101,7 @@ func main() {
 func newLogger(w io.Writer, profile colorprofile.Profile) *log.Logger {
 	logger := log.NewWithOptions(w, log.Options{
 		Level:           log.InfoLevel,
-		Prefix:          "review-bot",
+		Prefix:          "reviewer-bot",
 		ReportTimestamp: true,
 		TimeFormat:      time.TimeOnly,
 	})

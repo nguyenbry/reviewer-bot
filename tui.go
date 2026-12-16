@@ -543,7 +543,7 @@ func (m model) View() tea.View {
 	body := m.styles.app.Render(content)
 	v := tea.NewView(body)
 	v.AltScreen = true
-	v.WindowTitle = "review-bot"
+	v.WindowTitle = "reviewer-bot"
 	return v
 }
 
@@ -595,7 +595,7 @@ func (m model) contentWidth() int {
 }
 
 func (m model) renderHeader(width, pending, running, succeeded, failed int) string {
-	brand := m.styles.brandBadge.Render("✦ review-bot")
+	brand := m.styles.brandBadge.Render("✦ reviewer-bot")
 	stats := m.renderStatChips(pending, running, succeeded, failed)
 	top := spreadLine(brand, stats, width)
 
