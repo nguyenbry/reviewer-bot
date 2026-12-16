@@ -17,6 +17,7 @@ Owns all GitHub polling and PR readiness detection (lightweight GitHub REST clie
 A task is a single local process execution kicked off for a triggered PR.
 
 - **Command-agnostic runner interface:** Consumers depend on `loop.Runner` (`Model() string` and `Run(ctx, trigger.PullRequest, emit func(string)) error`) and `loop.Router` (`Select(trigger.PullRequest) Runner`). Multiple implementers plug in without changing the loop or queue. Each runner also exposes `RunningInString() string` (injected into prompts as `The PR number is <pr-number>. You're running in the \`<mode>\` mode. <message>`) and `Available(ctx) error` for startup probing.
+- **Prompt placeholder (`task/prompt.go`):** All three runners build their prompt with `buildReviewPrompt`, which replaces every `{{repo}}` in the prompt file with the pull request's `owner/repo`. One prompt file serves every repo in `GITHUB_REPOS`.
 - **`CommandRunner`:** Runs any arbitrary local command (includes `NewEchoRunner()` for `echo 1` testing) and captures bounded stderr.
 - **`AgyRunner` (weight 2, `agy -p`):** Reads the editable prompt message from `CLAUDE_PROMPT_FILE` (e.g. `prompts/review.example.md`) fresh on every run and invokes:
   ```text

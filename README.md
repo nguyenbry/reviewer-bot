@@ -45,6 +45,8 @@ Each run reads your prompt file fresh from disk and prefixes it with:
 The PR number is <PR>. You're running in the `<mode>` mode. <prompt file contents>
 ```
 
+Write `{{repo}}` in the prompt file wherever you need the repository name. Each run replaces it with the pull request's `owner/repo`, so one prompt file works for every repository in `GITHUB_REPOS`.
+
 ## Setup
 
 1. **Copy the example env and prompt files** (both `.env` and custom `prompts/*.md` files are gitignored):
@@ -70,7 +72,7 @@ The PR number is <PR>. You're running in the `<mode>` mode. <prompt file content
    # CODEX_WEIGHT=1
    ```
 
-3. **Customize `prompts/claude.md`** with your repository name and review instructions. To signal an unrecoverable review failure on a zero exit code, instruct the model to begin its final response with `ERROR: <reason>`.
+3. **Customize `prompts/claude.md`** with your review instructions. Keep `{{repo}}` where the repository name belongs. To signal an unrecoverable review failure on a zero exit code, instruct the model to begin its final response with `ERROR: <reason>`.
 
 4. **Run:**
 

@@ -1,4 +1,4 @@
-Review the pull request in repo `owner/repo`.
+Review the pull request in repo `{{repo}}`.
 
 ## How you are running
 
@@ -16,7 +16,7 @@ Post one formal GitHub review containing all inline comments:
 - Submit the review with `"event": "COMMENT"` rather than leaving it pending.
 
 ```bash
-gh api repos/owner/repo/pulls/<PR>/reviews --method POST --input - <<'EOF'
+gh api repos/{{repo}}/pulls/<PR>/reviews --method POST --input - <<'EOF'
 {
   "commit_id": "<head_sha>",
   "body": "## Automated first-pass review\n\nSummary...",
