@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -35,16 +36,47 @@ var (
 )
 
 func main() {
-	stderrLogger := newLogger(os.Stderr, colorprofile.Detect(os.Stderr, os.Environ()))
+	demo := flag.Bool("demo", false, "show the TUI with made-up pull requests and reviews; needs no setup")
+	flag.Parse()
 
+	stderrLogger := newLogger(os.Stderr, colorprofile.Detect(os.Stderr, os.Environ()))
+	setUp := newSession
+	if *demo {
+		setUp = newDemoSession
+	}
+	s, err := setUp(context.Background())
+	if err != nil {
+		stderrLogger.Fatal("startup failed", "err", err)
+	}
+	defer s.close()
+	if err := s.run(context.Background(), os.Stdin, os.Stdout, os.Environ()); err != nil {
+		stderrLogger.Error("reviewer-bot exited with error", "err", err)
+		s.close()
+		os.Exit(1)
+	}
+}
+
+// session is everything one run of the app needs, so the real app and the demo
+// differ only in how they build it.
+type session struct {
+	cfg     appConfig
+	source  loop.Source
+	lister  prLister
+	router  *loop.WeightedRouter
+	prompts []prompt.File
+	skipped []skippedCLI
+	close   func()
+}
+
+// newSession loads the configuration and checks every CLI the bot relies on.
+func newSession(ctx context.Context) (session, error) {
 	// Load local .env if present without overriding existing environment variables.
 	_ = godotenv.Load()
 
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
-		stderrLogger.Fatal("invalid configuration", "err", err)
+		return session{}, fmt.Errorf("invalid configuration: %w", err)
 	}
-
 	poller, err := trigger.NewPoller(trigger.Config{
 		Token:      cfg.githubToken,
 		Repos:      cfg.repos,
@@ -52,33 +84,34 @@ func main() {
 		HTTPClient: nil,
 	})
 	if err != nil {
-		stderrLogger.Error("failed to initialize github trigger", "err", err)
-		os.Exit(1)
+		return session{}, fmt.Errorf("initialize github trigger: %w", err)
 	}
-
 	prompts, err := openPrompts(cfg.promptFiles)
 	if err != nil {
-		stderrLogger.Fatal("invalid prompt file", "err", err)
+		return session{}, fmt.Errorf("invalid prompt file: %w", err)
 	}
 
-	cliCtx, cancelCLI := context.WithTimeout(context.Background(), cliAvailabilityTimeout)
-	router, skippedCLIs, err := selectAvailableRunners(cliCtx, enabledRunners(cfg))
-	cancelCLI()
+	cliCtx, cancelCLI := context.WithTimeout(ctx, cliAvailabilityTimeout)
+	defer cancelCLI()
+	router, skipped, err := selectAvailableRunners(cliCtx, enabledRunners(cfg))
 	if err != nil {
-		stderrLogger.Fatal("no review CLI available", "err", err)
+		return session{}, err
 	}
 
-	preflightCtx, cancelPreflight := context.WithTimeout(context.Background(), ghPreflightTimeout)
-	err = checkGHAccess(preflightCtx, cfg.repos)
-	cancelPreflight()
-	if err != nil {
-		stderrLogger.Fatal("gh preflight failed", "err", err)
+	ghCtx, cancelGH := context.WithTimeout(ctx, ghPreflightTimeout)
+	defer cancelGH()
+	if err := checkGHAccess(ghCtx, cfg.repos); err != nil {
+		return session{}, err
 	}
-
-	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, prompts, router.Summary(), skippedCLIs); err != nil {
-		stderrLogger.Error("reviewer-bot exited with error", "err", err)
-		os.Exit(1)
-	}
+	return session{
+		cfg:     cfg,
+		source:  poller,
+		lister:  poller,
+		router:  router,
+		prompts: prompts,
+		skipped: skipped,
+		close:   func() {},
+	}, nil
 }
 
 // openPrompts opens every prompt file in order, or reports all the bad ones.
@@ -120,31 +153,17 @@ func newLogger(w io.Writer, profile colorprofile.Profile) *log.Logger {
 	return logger
 }
 
-func run(
-	ctx context.Context,
-	stdin io.Reader,
-	stdout io.Writer,
-	env []string,
-	cfg appConfig,
-	source loop.Source,
-	lister prLister,
-	router loop.Router,
-	prompts []prompt.File,
-	modelLabel string,
-	skippedCLIs []skippedCLI,
-) error {
+// run shows the TUI and reviews pull requests until the user quits.
+func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sink := newLogSink()
-	logger := newLogger(sink, colorprofile.Detect(stdout, env))
-
 	var p *tea.Program
-	runnerLoop, err := loop.NewWithRouter(source, router, loop.Config{
-		Prompts:        prompts,
-		PollInterval:   cfg.pollInterval,
-		MaxConcurrency: cfg.maxConcurrency,
-		TaskTimeout:    cfg.taskTimeout,
+	runnerLoop, err := loop.NewWithRouter(s.source, s.router, loop.Config{
+		Prompts:        s.prompts,
+		PollInterval:   s.cfg.pollInterval,
+		MaxConcurrency: s.cfg.maxConcurrency,
+		TaskTimeout:    s.cfg.taskTimeout,
 		OnEvent: func(ev loop.Event) {
 			p.Send(ev)
 		},
@@ -154,10 +173,10 @@ func run(
 	}
 
 	var loadPRs func() tea.Cmd
-	if lister != nil {
+	if s.lister != nil {
 		loadPRs = func() tea.Cmd {
 			return func() tea.Msg {
-				prs, listErr := lister.ListRecent(ctx, pickerPRLimit)
+				prs, listErr := s.lister.ListRecent(ctx, pickerPRLimit)
 				return prsLoadedMsg{prs: prs, err: listErr}
 			}
 		}
@@ -171,33 +190,27 @@ func run(
 	}
 
 	m := newModel(modelConfig{
-		logger:      logger,
-		waitLog:     waitForLog(ctx, sink.lines),
-		loadPRs:     loadPRs,
-		enqueuePRs:  enqueuePRs,
-		modelLabel:  modelLabel,
-		repoCount:   len(cfg.repos),
-		maxConcur:   cfg.maxConcurrency,
-		taskTimeout: cfg.taskTimeout,
+		loadPRs:      loadPRs,
+		enqueuePRs:   enqueuePRs,
+		shares:       s.router.Shares(),
+		repos:        s.cfg.repos,
+		maxConcur:    s.cfg.maxConcurrency,
+		taskTimeout:  s.cfg.taskTimeout,
+		pollInterval: s.cfg.pollInterval,
+		clock:        time.Now,
 	})
+
+	for _, skipped := range s.skipped {
+		m.warn(skipped.model+" is unavailable, so it gets no reviews", skipped.err)
+	}
+	m.note("●", sky, tint(slate200, "watching ")+m.repoLabel())
 
 	p = tea.NewProgram(
 		m,
 		tea.WithContext(ctx),
 		tea.WithInput(stdin),
 		tea.WithOutput(stdout),
-	)
-
-	for _, skipped := range skippedCLIs {
-		logger.Warn("cli unavailable; excluded from router", "model", skipped.model, "err", skipped.err)
-	}
-
-	logger.Info(
-		"listening for ready pull requests",
-		"repos", len(cfg.repos),
-		"models", modelLabel,
-		"concurrency", cfg.maxConcurrency,
-		"timeout", cfg.taskTimeout,
+		tea.WithEnvironment(env),
 	)
 
 	loopDone := make(chan struct{})

@@ -10,7 +10,7 @@ Owns all GitHub polling and PR readiness detection (lightweight GitHub REST clie
 
 - `Repo` and `PullRequest` value types with unexported fields, validating constructors, and `PullRequest.IdempotencyKey()` (`<owner>/<name>#<number>`).
 - Synchronous `Poller.Poll(ctx) ([]PullRequest, error)` — owns no goroutines. The initial successful poll per repo snapshots open PRs (ready vs. draft) without emitting tasks; subsequent polls emit only newly opened non-draft PRs and draft → ready transitions.
-- Transient GitHub API / network errors are surfaced to the TUI and pretty logs while polling continues.
+- Transient GitHub API / network errors show in the TUI while polling continues.
 
 ### Tasks & Command Abstraction (`task/`)
 
@@ -44,7 +44,7 @@ A task is kicked off for a triggered PR and runs one local process per prompt fi
 ### Concurrency, Queue & Idempotency (`loop/`)
 
 - Consumer-defined interfaces: `Source` (`Poll(ctx) ([]trigger.PullRequest, error)`), `Runner` (`Model() string`, `Run(ctx, trigger.PullRequest, prompt.File, emit func(string)) error`), and `Router` (`Select(trigger.PullRequest) Runner`).
-- `WeightedRouter` normalizes entry weights by their GCD and selects runners randomly according to the resulting probabilities. At startup, `selectAvailableRunners` probes `AgyRunner` (weight 2), `ClaudeRunner` (weight 1), and `CodexRunner` (weight 1) concurrently, drops any unavailable CLIs (logging warnings in the TUI), crashes if zero CLIs are available, and re-proportionalizes the remaining weights automatically (e.g., `2/4 · 1/4 · 1/4` with all three, `2/3 · 1/3` if `codex` is missing, `1/2 · 1/2` if `agy` is missing, or `1/1` if only one is available). `SingleRunner` adapts a single `Runner` when no split is needed.
+- `WeightedRouter` normalizes entry weights by their GCD and selects runners randomly according to the resulting probabilities. At startup, `selectAvailableRunners` probes `AgyRunner` (weight 2), `ClaudeRunner` (weight 1), and `CodexRunner` (weight 1) concurrently, drops any unavailable CLIs (noted in the Activity feed), crashes if zero CLIs are available, and re-proportionalizes the remaining weights automatically (e.g., `2/4 · 1/4 · 1/4` with all three, `2/3 · 1/3` if `codex` is missing, `1/2 · 1/2` if `agy` is missing, or `1/1` if only one is available). `SingleRunner` adapts a single `Runner` when no split is needed.
 - Single-owner coordinator (`Loop.Run(ctx)`): one poller goroutine feeds `pollCh` without overlapping polls; the coordinator owns the ephemeral in-memory FIFO queue, `active` idempotency-key map, and `running` count with no mutexes; up to `MAX_CONCURRENCY` tasks run concurrently. A task holds one `Run` per prompt file; its runs start together, and the task keeps its slot until the last one finishes. The `Router` picks a model for each run separately.
 - Active idempotency deduplication skips duplicate triggers when a task for the same `<owner>/<name>#<number>` is already `Pending` or `Running`.
 - `Run` derives `Status()` from its timestamps and error, and `Task` derives its status and duration from its runs, so impossible states cannot be represented. A task fails if any of its runs failed.
@@ -64,8 +64,10 @@ A task is kicked off for a triggered PR and runs one local process per prompt fi
   - `AGY_WEIGHT` — relative weight for `AgyRunner` (`gemini-4-neon-xhigh`)
   - `CLAUDE_WEIGHT` — relative weight for `ClaudeRunner` (`claude-opus-5-5`)
   - `CODEX_WEIGHT` — relative weight for `CodexRunner` (`gpt-6.3-astra`)
-- Bubble Tea v2 + Lip Gloss v2 alt-screen TUI wired with `trigger.Poller`, `loop.WeightedRouter` (`task.AgyRunner` + `task.ClaudeRunner` + `task.CodexRunner`), `loop.Loop`, and Charm `log/v2` pretty logs.
-- Displays the active model split in the header, task counts, live task rows (status badge, PR ref, color-coded model badge, elapsed duration, error detail, and with two prompts a nested row per run), a poll error banner (auto-cleared on recovery), and a live pretty log panel (including the selected `model` on each task event).
+- Bubble Tea v2 alt-screen TUI. `main.go` builds a `session` (config, `trigger.Poller`, `loop.WeightedRouter`, prompts) and runs it; `--demo` builds the same `session` from made-up pull requests and runners (`demo.go`).
+- The screen is drawn from the clock on every tick, so there is no animation state: `theme.go` holds the colors and effects, `dashboard.go` the layout, header and panel frame, `tasks.go` the Reviews panel, `activity.go` the feed, `models.go` the per-model stats, and `picker.go` the PR picker. It redraws every 80 ms while something is moving and every 200 ms when idle.
+- Reviews are grouped as running, queued, then finished. A finished task folds into one row and glows for two seconds; failed runs keep their error. GitHub errors show in a banner until a check succeeds.
+- Pull request titles come from GitHub, so `PullRequest.WithTitle` turns control characters into spaces before they reach the terminal.
 - Interactive PR picker (`p`): fetches the latest 20 open PRs across watched repos via `Poller.ListRecent` without mutating poller state, lets you multi-select with `space` (or `a` for all/none), and submits the selection on `enter` into `Loop.Enqueue` so the normal FIFO queue, `MAX_CONCURRENCY` cap, and active idempotency deduplication apply.
 
 ### Ephemeral Trailing Output per Running Task

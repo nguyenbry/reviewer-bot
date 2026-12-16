@@ -18,6 +18,10 @@ default:
 run *args:
     go run . "$@"
 
+# Show the TUI with made-up pull requests and reviews. Needs no setup.
+demo:
+    go run . --demo
+
 # Autoformat all Go source (go fix, goimports, and golangci-lint's configured
 # gci + gofumpt formatters).
 fmt path="./...":

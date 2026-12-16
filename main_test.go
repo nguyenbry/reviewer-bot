@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -85,12 +87,40 @@ func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 		called: atomic.Int32{},
 		prs:    []trigger.PullRequest{pr},
 	}
-	runner := task.NewEchoRunner()
-
+	router, err := loop.NewWeightedRouter(loop.WeightedOption{Runner: task.NewEchoRunner(), Weight: 1})
+	if err != nil {
+		t.Fatalf("NewWeightedRouter: %v", err)
+	}
 	stdin := bytes.NewBufferString("q")
 	var stdout bytes.Buffer
 
-	if err := run(t.Context(), stdin, &stdout, []string{"TERM=xterm-256color"}, cfg, src, nil, loop.SingleRunner(runner), []prompt.File{testPrompt(t)}, runner.Model(), nil); err != nil {
+	s := session{
+		cfg:     cfg,
+		source:  src,
+		lister:  nil,
+		router:  router,
+		prompts: []prompt.File{testPrompt(t)},
+		skipped: []skippedCLI{{model: "gpt-6.3-astra", err: errStubCLIUnavailable}},
+		close:   func() {},
+	}
+	if err := s.run(t.Context(), stdin, &stdout, []string{"TERM=xterm-256color"}); err != nil {
 		t.Fatalf("run() error = %v", err)
+	}
+}
+
+func TestDemoRunsWithoutAnySetup(t *testing.T) {
+	t.Parallel()
+
+	s, err := newDemoSession(t.Context())
+	if err != nil {
+		t.Fatalf("newDemoSession: %v", err)
+	}
+	var stdout bytes.Buffer
+	if err := s.run(t.Context(), bytes.NewBufferString("q"), &stdout, []string{"TERM=xterm-256color"}); err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	s.close()
+	if _, err := os.Stat(s.prompts[0].String()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("demo prompt file after close: err = %v, want it removed", err)
 	}
 }

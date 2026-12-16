@@ -1,24 +1,13 @@
 # reviewer-bot
 
-A local Go terminal UI (TUI) that watches GitHub repositories for pull requests becoming ready for review, queues them with bounded concurrency, and dispatches reviews across your installed AI CLIs (`agy`, `claude`, `codex`) with live trailing output and pretty logs.
+A local Go terminal UI (TUI) that watches GitHub repositories for pull requests becoming ready for review, queues them with bounded concurrency, and dispatches reviews across your installed AI CLIs (`agy`, `claude`, `codex`) with a live, animated dashboard.
 
-```text
- ✦ reviewer-bot                                          1 running  0 queued  1 ok  1 err
- 1 repo · 2/4 gemini-4-neon-xhigh · 1/4 claude-opus-5-5 · 1/4 gpt-6.3-astra · max 4 · 10m0s
-╭─ Tasks ───────────────────────────────────────────────────────────── 1 running · 3 total ─╮
-│  ✓ SUCCESS   owner/repo#712   ✦ gemini-4-neon-xhigh                                1m14s  │
-│  ⠋ RUNNING   owner/repo#714   ◈ gpt-6.3-astra                                      18.2s  │
-│     ├─ session started (gpt-6.3-astra)                                                    │
-│     ├─ cmd: gh pr view 714 --json files,headRefOid                                        │
-│     └─ thinking...                                                                        │
-│  ✗ ERROR     owner/repo#713   ◆ claude-opus-5-5   exit status 1: rate limited       4.1s  │
-╰───────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ Logs ────────────────────────────────────────────────────────────────────────── 9 lines ─╮
-│ 10:36:01 INFO  reviewer-bot: polled github eligible=1                                     │
-│ 10:36:01 INFO  reviewer-bot: task started id=3 pr=owner/repo#714 model=gpt-6.3-astra      │
-│ 10:36:01 ERROR reviewer-bot: task failed id=2 pr=owner/repo#713 model=claude-opus-5-5 ... │
-╰───────────────────────────────────────────────────────────────────────────────────────────╯
- p  pick PRs   q  quit                                                            ⠋ 1 active
+![Two pull requests under review, each with two prompts](docs/dashboard.png)
+
+See it for yourself with made-up pull requests. No tokens, CLIs or setup needed:
+
+```bash
+go run . --demo
 ```
 
 ## Features
@@ -53,10 +42,10 @@ Write `{{repo}}` in the prompt file wherever you need the repository name. Each 
 Set `CLAUDE_PROMPT_FILE_2` to run a second prompt file alongside the first. Each task then shows both runs nested under it:
 
 ```text
- ⠋ RUNNING   owner/repo#714                                                           42s
-    ├─  ⠋ RUNNING   claude.md     ✦ gemini-4-neon-xhigh                               42s
-    │      └─ cmd: gh pr diff 714
-    └─  ✓ SUCCESS   claude-2.md   ◈ gpt-6.3-astra                                   31.4s
+ ⠹ #714  Retry the upload when the token expires         ━━━━━╸────────────     42s
+   ├─ ⠼ ✦ gemini-4-neon-xhigh  claude.md
+   │     gh pr diff 714
+   ╰─ ✓ ◈ gpt-6.3-astra        claude-2.md                                      31s
 ```
 
 - The model is picked separately for each run with the same weights, so both runs can land on the same model.
@@ -104,6 +93,18 @@ Both runs work on the same pull request at the same time, so have each prompt as
    go run .
    ```
 
+## The dashboard
+
+![The idle screen, waiting for pull requests](docs/idle.png)
+
+- **Reviews** lists running tasks first, then queued ones, then finished ones with the latest on top. Finished tasks fold into one row, and failed runs keep their error. The bar shows how much of `TASK_TIMEOUT_SECONDS` is used.
+- **Activity** is a short feed of what just happened.
+- **Models** shows each model's share of the picks, its results, and its average time. It appears when the terminal is at least 124 columns wide.
+- Borders glow green or red for two seconds when a review finishes.
+- Pull request numbers are links in terminals that support them.
+
+The colors are made for a dark terminal with 24-bit color.
+
 ## Keybindings
 
 ### Dashboard
@@ -121,6 +122,7 @@ Both runs work on the same pull request at the same time, so have each prompt as
 ## Development
 
 ```bash
+just demo    # the dashboard with made-up reviews
 just fmt     # go fix + goimports + gci + gofumpt
 just verify  # build, vet, golangci-lint (incl. custom ruleguard rules), go fix -diff, go test
 just test -race ./...
