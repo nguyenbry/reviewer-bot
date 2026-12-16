@@ -11,35 +11,11 @@ import (
 	"time"
 )
 
-func TestNewCodexRunnerValidatesPromptFile(t *testing.T) {
-	t.Parallel()
-
-	if _, err := NewCodexRunner("   "); !errors.Is(err, ErrEmptyPromptFile) {
-		t.Fatalf("NewCodexRunner(blank) err = %v, want ErrEmptyPromptFile", err)
-	}
-
-	missing := filepath.Join(t.TempDir(), "does-not-exist.md")
-	if _, err := NewCodexRunner(missing); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("NewCodexRunner(missing) err = %v, want os.ErrNotExist", err)
-	}
-
-	emptyFile := filepath.Join(t.TempDir(), "empty.md")
-	if err := os.WriteFile(emptyFile, []byte(" \n\t "), 0o600); err != nil {
-		t.Fatalf("write empty prompt: %v", err)
-	}
-	if _, err := NewCodexRunner(emptyFile); !errors.Is(err, ErrEmptyPrompt) {
-		t.Fatalf("NewCodexRunner(empty) err = %v, want ErrEmptyPrompt", err)
-	}
-}
-
 func TestCodexRunnerInvokesExecWithExpectedFlags(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review this PR thoroughly.\n"), 0o600); err != nil {
-		t.Fatalf("write prompt: %v", err)
-	}
+	file := testPrompt(t, "Review this PR thoroughly.\n")
 
 	argsFile := filepath.Join(dir, "args.txt")
 	fakeCodex := filepath.Join(dir, "fake-codex.sh")
@@ -51,10 +27,7 @@ func TestCodexRunnerInvokesExecWithExpectedFlags(t *testing.T) {
 		t.Fatalf("write fake codex: %v", err)
 	}
 
-	runner, err := NewCodexRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewCodexRunner: %v", err)
-	}
+	runner := NewCodexRunner()
 	if got := runner.Model(); got != codexModel {
 		t.Fatalf("Model() = %q, want %q", got, codexModel)
 	}
@@ -66,7 +39,7 @@ func TestCodexRunnerInvokesExecWithExpectedFlags(t *testing.T) {
 		t.Fatalf("Available() error = %v", err)
 	}
 
-	if err := runner.Run(t.Context(), testPR(t), nil); err != nil {
+	if err := runner.Run(t.Context(), testPR(t), file, nil); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -94,10 +67,7 @@ func TestCodexRunnerStreamsJSONLAndSkipsOversizedLines(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review"), 0o600); err != nil {
-		t.Fatalf("write prompt: %v", err)
-	}
+	file := testPrompt(t, "Review")
 
 	hugePayload := strings.Repeat("x", maxParsedLineBytes+1024)
 	streamFile := filepath.Join(dir, "stream.jsonl")
@@ -122,14 +92,11 @@ func TestCodexRunnerStreamsJSONLAndSkipsOversizedLines(t *testing.T) {
 		t.Fatalf("write fake codex: %v", err)
 	}
 
-	runner, err := NewCodexRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewCodexRunner: %v", err)
-	}
+	runner := NewCodexRunner()
 	runner.binary = fakeCodex
 
 	var emitted []string
-	err = runner.Run(t.Context(), testPR(t), func(line string) {
+	err := runner.Run(t.Context(), testPR(t), file, func(line string) {
 		emitted = append(emitted, line)
 	})
 	if err != nil {
@@ -208,10 +175,7 @@ func TestCodexRunnerReportsTurnFailedAndErrorPrefixedMessages(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			promptFile := filepath.Join(dir, "claude.md")
-			if err := os.WriteFile(promptFile, []byte("Review"), 0o600); err != nil {
-				t.Fatalf("write prompt: %v", err)
-			}
+			file := testPrompt(t, "Review")
 
 			streamFile := filepath.Join(dir, "stream.jsonl")
 			if err := os.WriteFile(streamFile, []byte(strings.Join(tc.lines, "\n")+"\n"), 0o600); err != nil {
@@ -228,13 +192,10 @@ func TestCodexRunnerReportsTurnFailedAndErrorPrefixedMessages(t *testing.T) {
 				t.Fatalf("write fake codex: %v", err)
 			}
 
-			runner, err := NewCodexRunner(promptFile)
-			if err != nil {
-				t.Fatalf("NewCodexRunner: %v", err)
-			}
+			runner := NewCodexRunner()
 			runner.binary = fakeCodex
 
-			runErr := runner.Run(t.Context(), testPR(t), nil)
+			runErr := runner.Run(t.Context(), testPR(t), file, nil)
 			if tc.wantMatch == "" {
 				if runErr != nil {
 					t.Fatalf("Run() error = %v, want nil", runErr)
@@ -258,10 +219,7 @@ func TestCodexRunnerTimeoutKillsProcessGroup(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review"), 0o600); err != nil {
-		t.Fatalf("write prompt: %v", err)
-	}
+	file := testPrompt(t, "Review")
 
 	fakeCodex := filepath.Join(dir, "fake-codex.sh")
 	script := "#!/bin/sh\nsleep 30\n"
@@ -269,16 +227,13 @@ func TestCodexRunnerTimeoutKillsProcessGroup(t *testing.T) {
 		t.Fatalf("write fake codex: %v", err)
 	}
 
-	runner, err := NewCodexRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewCodexRunner: %v", err)
-	}
+	runner := NewCodexRunner()
 	runner.binary = fakeCodex
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 
-	runErr := runner.Run(ctx, testPR(t), nil)
+	runErr := runner.Run(ctx, testPR(t), file, nil)
 	if !errors.Is(runErr, ErrTimedOut) {
 		t.Fatalf("Run() error = %v, want ErrTimedOut", runErr)
 	}

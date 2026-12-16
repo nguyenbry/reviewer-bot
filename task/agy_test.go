@@ -11,27 +11,11 @@ import (
 	"time"
 )
 
-func TestNewAgyRunnerValidatesPromptFile(t *testing.T) {
-	t.Parallel()
-
-	if _, err := NewAgyRunner(""); !errors.Is(err, ErrEmptyPromptFile) {
-		t.Fatalf("empty path error = %v, want ErrEmptyPromptFile", err)
-	}
-
-	missing := filepath.Join(t.TempDir(), "missing.md")
-	if _, err := NewAgyRunner(missing); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing file error = %v, want os.ErrNotExist", err)
-	}
-}
-
 func TestAgyRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review carefully\n"), 0o600); err != nil {
-		t.Fatalf("write prompt file: %v", err)
-	}
+	file := testPrompt(t, "Review carefully\n")
 
 	argsFile := filepath.Join(dir, "args.txt")
 	ndjsonFile := filepath.Join(dir, "stream.ndjson")
@@ -56,10 +40,7 @@ func TestAgyRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 		t.Fatalf("write fake agy: %v", err)
 	}
 
-	runner, err := NewAgyRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewAgyRunner: %v", err)
-	}
+	runner := NewAgyRunner()
 	if runner.Model() != "gemini-4-neon-xhigh" {
 		t.Fatalf("Model() = %q, want gemini-4-neon-xhigh", runner.Model())
 	}
@@ -72,7 +53,7 @@ func TestAgyRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	}
 
 	var emitted []string
-	if err := runner.Run(t.Context(), testPR(t), func(line string) {
+	if err := runner.Run(t.Context(), testPR(t), file, func(line string) {
 		emitted = append(emitted, line)
 	}); err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -112,23 +93,17 @@ func TestAgyRunnerSurfacesErrorsAndTimeout(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		promptFile := filepath.Join(dir, "claude.md")
-		if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		file := testPrompt(t, "Review PR")
 		fakeAgy := filepath.Join(dir, "err-agy.sh")
 		script := "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"quota exceeded\"}}'\nexit 0\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake agy: %v", err)
 		}
 
-		runner, err := NewAgyRunner(promptFile)
-		if err != nil {
-			t.Fatalf("NewAgyRunner: %v", err)
-		}
+		runner := NewAgyRunner()
 		runner.binary = fakeAgy
 
-		runErr := runner.Run(t.Context(), testPR(t), nil)
+		runErr := runner.Run(t.Context(), testPR(t), file, nil)
 		if !errors.Is(runErr, ErrAgyResult) || !strings.Contains(runErr.Error(), "quota exceeded") {
 			t.Fatalf("Run() error = %v, want ErrAgyResult with quota exceeded", runErr)
 		}
@@ -138,23 +113,17 @@ func TestAgyRunnerSurfacesErrorsAndTimeout(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		promptFile := filepath.Join(dir, "claude.md")
-		if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		file := testPrompt(t, "Review PR")
 		fakeAgy := filepath.Join(dir, "prefix-agy.sh")
 		script := "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ERROR: cannot post review\"}}'\nexit 0\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake agy: %v", err)
 		}
 
-		runner, err := NewAgyRunner(promptFile)
-		if err != nil {
-			t.Fatalf("NewAgyRunner: %v", err)
-		}
+		runner := NewAgyRunner()
 		runner.binary = fakeAgy
 
-		runErr := runner.Run(t.Context(), testPR(t), nil)
+		runErr := runner.Run(t.Context(), testPR(t), file, nil)
 		if !errors.Is(runErr, ErrAgyResult) || !strings.Contains(runErr.Error(), "cannot post review") {
 			t.Fatalf("Run() error = %v, want ErrAgyResult with cannot post review", runErr)
 		}
@@ -164,25 +133,19 @@ func TestAgyRunnerSurfacesErrorsAndTimeout(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		promptFile := filepath.Join(dir, "claude.md")
-		if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		file := testPrompt(t, "Review PR")
 		fakeAgy := filepath.Join(dir, "slow-agy.sh")
 		if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil {
 			t.Fatalf("write fake agy: %v", err)
 		}
 
-		runner, err := NewAgyRunner(promptFile)
-		if err != nil {
-			t.Fatalf("NewAgyRunner: %v", err)
-		}
+		runner := NewAgyRunner()
 		runner.binary = fakeAgy
 
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 		defer cancel()
 
-		runErr := runner.Run(ctx, testPR(t), nil)
+		runErr := runner.Run(ctx, testPR(t), file, nil)
 		if !errors.Is(runErr, ErrTimedOut) || !errors.Is(runErr, context.DeadlineExceeded) {
 			t.Fatalf("Run() error = %v, want ErrTimedOut + context.DeadlineExceeded", runErr)
 		}

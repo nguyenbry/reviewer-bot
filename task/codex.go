@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -28,29 +29,17 @@ var ErrCodexResult = errors.New("codex reported error")
 // stdout JSONL events are condensed into ephemeral progress lines, and stderr
 // is captured into a bounded 4 KiB buffer for failure detail.
 type CodexRunner struct {
-	promptFile string
-	binary     string
+	binary string
 }
 
-// NewCodexRunner validates that promptFile exists and contains a non-empty
-// prompt message, returning a CodexRunner targeting gpt-6.3-astra (xhigh).
-func NewCodexRunner(promptFile string) (*CodexRunner, error) {
-	path := strings.TrimSpace(promptFile)
-	if path == "" {
-		return nil, ErrEmptyPromptFile
-	}
-	if _, err := readPromptMessage(path); err != nil {
-		return nil, err
-	}
-	return &CodexRunner{
-		promptFile: path,
-		binary:     codexBinary,
-	}, nil
+// NewCodexRunner returns a CodexRunner that runs codex from PATH.
+func NewCodexRunner() *CodexRunner {
+	return &CodexRunner{binary: codexBinary}
 }
 
-// Command returns a short label identifying this runner.
-func (r *CodexRunner) Command() string {
-	return fmt.Sprintf("%s exec (%s)", r.binary, r.promptFile)
+// label names one run in process errors.
+func (r *CodexRunner) label(file prompt.File) string {
+	return fmt.Sprintf("%s exec (%s)", r.binary, file)
 }
 
 // Model returns the pinned OpenAI Codex model identifier.
@@ -64,10 +53,10 @@ func (r *CodexRunner) Available(ctx context.Context) error {
 	return checkCLIAvailable(ctx, r.binary)
 }
 
-// Run reads the current prompt message from disk and executes codex exec in
+// Run reads the current text of file and executes codex exec in
 // headless JSONL mode. Stdin connects to os.DevNull.
-func (r *CodexRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error {
-	prompt, err := buildReviewPrompt(r.promptFile, r.RunningInString(), pr)
+func (r *CodexRunner) Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(line string)) error {
+	text, err := file.Render(pr, r.RunningInString())
 	if err != nil {
 		return err
 	}
@@ -79,7 +68,7 @@ func (r *CodexRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func
 		"--model", codexModel,
 		"-c", `model_reasoning_effort="` + codexReasoningEffort + `"`,
 		"--json",
-		prompt,
+		text,
 	}
 
 	stderr := limitedBuffer{
@@ -110,7 +99,7 @@ func (r *CodexRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func
 		}
 	}
 
-	runErr := runProcess(ctx, r.binary, args, r.Command(), prEnv(pr), onStdout, &stderr)
+	runErr := runProcess(ctx, r.binary, args, r.label(file), prEnv(pr), onStdout, &stderr)
 	if runErr != nil {
 		detail := resultErrMsg
 		if detail == "" {

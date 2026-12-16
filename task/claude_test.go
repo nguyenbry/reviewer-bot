@@ -9,28 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nguyenbry/reviewer-bot/prompt"
 )
-
-func TestNewClaudeRunnerValidatesPromptFile(t *testing.T) {
-	t.Parallel()
-
-	if _, err := NewClaudeRunner(""); !errors.Is(err, ErrEmptyPromptFile) {
-		t.Fatalf("empty path error = %v, want ErrEmptyPromptFile", err)
-	}
-
-	missing := filepath.Join(t.TempDir(), "missing.txt")
-	if _, err := NewClaudeRunner(missing); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing file error = %v, want os.ErrNotExist", err)
-	}
-
-	blank := filepath.Join(t.TempDir(), "blank.txt")
-	if err := os.WriteFile(blank, []byte("   \n\t\n"), 0o600); err != nil {
-		t.Fatalf("write blank file: %v", err)
-	}
-	if _, err := NewClaudeRunner(blank); !errors.Is(err, ErrEmptyPrompt) {
-		t.Fatalf("blank file error = %v, want ErrEmptyPrompt", err)
-	}
-}
 
 func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	t.Parallel()
@@ -61,10 +42,11 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 		t.Fatalf("write fake claude: %v", err)
 	}
 
-	runner, err := NewClaudeRunner(promptFile)
+	file, err := prompt.Open(promptFile)
 	if err != nil {
-		t.Fatalf("NewClaudeRunner: %v", err)
+		t.Fatalf("prompt.Open: %v", err)
 	}
+	runner := NewClaudeRunner()
 	if got := runner.RunningInString(); got != "claude -p" {
 		t.Fatalf("RunningInString() = %q, want %q", got, "claude -p")
 	}
@@ -74,7 +56,7 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	}
 
 	var emitted []string
-	if err := runner.Run(t.Context(), testPR(t), func(line string) {
+	if err := runner.Run(t.Context(), testPR(t), file, func(line string) {
 		emitted = append(emitted, line)
 	}); err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -114,7 +96,7 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	if err := os.WriteFile(promptFile, []byte("Updated prompt"), 0o600); err != nil {
 		t.Fatalf("update prompt file: %v", err)
 	}
-	if err := runner.Run(t.Context(), testPR(t), nil); err != nil {
+	if err := runner.Run(t.Context(), testPR(t), file, nil); err != nil {
 		t.Fatalf("second Run() error = %v", err)
 	}
 	gotRaw, err = os.ReadFile(argsFile)
@@ -132,10 +114,7 @@ func TestClaudeRunnerCapturesStderrOnNonZeroExit(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-		t.Fatalf("write prompt file: %v", err)
-	}
+	file := testPrompt(t, "Review PR")
 
 	fakeClaude := filepath.Join(dir, "fail-claude.sh")
 	script := "#!/bin/sh\necho 'invalid model' >&2\nexit 3\n"
@@ -143,13 +122,10 @@ func TestClaudeRunnerCapturesStderrOnNonZeroExit(t *testing.T) {
 		t.Fatalf("write fake claude: %v", err)
 	}
 
-	runner, err := NewClaudeRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewClaudeRunner: %v", err)
-	}
+	runner := NewClaudeRunner()
 	runner.binary = fakeClaude
 
-	runErr := runner.Run(t.Context(), testPR(t), func(string) {})
+	runErr := runner.Run(t.Context(), testPR(t), file, func(string) {})
 	if !errors.Is(runErr, ErrNonZeroExit) {
 		t.Fatalf("Run() error = %v, want ErrNonZeroExit", runErr)
 	}
@@ -172,23 +148,17 @@ func TestClaudeRunnerSurfacesStreamResultError(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		promptFile := filepath.Join(dir, "claude.md")
-		if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		file := testPrompt(t, "Review PR")
 		fakeClaude := filepath.Join(dir, "result-err-exit1.sh")
 		script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"Credit balance is too low\"}'\nexit 1\n"
 		if err := os.WriteFile(fakeClaude, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake claude: %v", err)
 		}
 
-		runner, err := NewClaudeRunner(promptFile)
-		if err != nil {
-			t.Fatalf("NewClaudeRunner: %v", err)
-		}
+		runner := NewClaudeRunner()
 		runner.binary = fakeClaude
 
-		runErr := runner.Run(t.Context(), testPR(t), nil)
+		runErr := runner.Run(t.Context(), testPR(t), file, nil)
 		var exitErr *ExitError
 		if !errors.As(runErr, &exitErr) {
 			t.Fatalf("expected *ExitError, got %v", runErr)
@@ -202,23 +172,17 @@ func TestClaudeRunnerSurfacesStreamResultError(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		promptFile := filepath.Join(dir, "claude.md")
-		if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		file := testPrompt(t, "Review PR")
 		fakeClaude := filepath.Join(dir, "result-err-exit0.sh")
 		script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"Rate limited\"}'\nexit 0\n"
 		if err := os.WriteFile(fakeClaude, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake claude: %v", err)
 		}
 
-		runner, err := NewClaudeRunner(promptFile)
-		if err != nil {
-			t.Fatalf("NewClaudeRunner: %v", err)
-		}
+		runner := NewClaudeRunner()
 		runner.binary = fakeClaude
 
-		runErr := runner.Run(t.Context(), testPR(t), nil)
+		runErr := runner.Run(t.Context(), testPR(t), file, nil)
 		if !errors.Is(runErr, ErrClaudeResult) {
 			t.Fatalf("Run() error = %v, want ErrClaudeResult", runErr)
 		}
@@ -231,23 +195,17 @@ func TestClaudeRunnerSurfacesStreamResultError(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		promptFile := filepath.Join(dir, "claude.md")
-		if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-			t.Fatalf("write prompt file: %v", err)
-		}
+		file := testPrompt(t, "Review PR")
 		fakeClaude := filepath.Join(dir, "result-prefix-err.sh")
 		script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"ERROR: gh account cannot comment on PR\"}'\nexit 0\n"
 		if err := os.WriteFile(fakeClaude, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake claude: %v", err)
 		}
 
-		runner, err := NewClaudeRunner(promptFile)
-		if err != nil {
-			t.Fatalf("NewClaudeRunner: %v", err)
-		}
+		runner := NewClaudeRunner()
 		runner.binary = fakeClaude
 
-		runErr := runner.Run(t.Context(), testPR(t), nil)
+		runErr := runner.Run(t.Context(), testPR(t), file, nil)
 		if !errors.Is(runErr, ErrClaudeResult) {
 			t.Fatalf("Run() error = %v, want ErrClaudeResult", runErr)
 		}
@@ -261,26 +219,20 @@ func TestClaudeRunnerTimeoutKillsProcess(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-		t.Fatalf("write prompt file: %v", err)
-	}
+	file := testPrompt(t, "Review PR")
 
 	fakeClaude := filepath.Join(dir, "slow-claude.sh")
 	if err := os.WriteFile(fakeClaude, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil {
 		t.Fatalf("write fake claude: %v", err)
 	}
 
-	runner, err := NewClaudeRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewClaudeRunner: %v", err)
-	}
+	runner := NewClaudeRunner()
 	runner.binary = fakeClaude
 
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancel()
 
-	runErr := runner.Run(ctx, testPR(t), func(string) {})
+	runErr := runner.Run(ctx, testPR(t), file, func(string) {})
 	if !errors.Is(runErr, ErrTimedOut) || !errors.Is(runErr, context.DeadlineExceeded) {
 		t.Fatalf("Run() error = %v, want ErrTimedOut + context.DeadlineExceeded", runErr)
 	}
@@ -290,15 +242,7 @@ func TestClaudeRunnerAvailableDetectsMissingAndFailingBinary(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promptFile := filepath.Join(dir, "claude.md")
-	if err := os.WriteFile(promptFile, []byte("Review PR"), 0o600); err != nil {
-		t.Fatalf("write prompt file: %v", err)
-	}
-
-	runner, err := NewClaudeRunner(promptFile)
-	if err != nil {
-		t.Fatalf("NewClaudeRunner: %v", err)
-	}
+	runner := NewClaudeRunner()
 
 	runner.binary = filepath.Join(dir, "no-such-binary")
 	if err := runner.Available(t.Context()); !errors.Is(err, ErrUnavailable) {

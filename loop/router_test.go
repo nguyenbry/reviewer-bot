@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -17,7 +18,7 @@ type namedRunner struct {
 
 func (r namedRunner) Model() string { return r.model }
 
-func (r namedRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(string)) error {
+func (r namedRunner) Run(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(string)) error {
 	if r.fn == nil {
 		return nil
 	}
@@ -144,6 +145,7 @@ func TestLoopWithRouterAssignsModelPerTask(t *testing.T) {
 	doneCh := make(chan struct{})
 
 	l, err := NewWithRouter(src, router, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 3,
 		TaskTimeout:    5 * time.Second,

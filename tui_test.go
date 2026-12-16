@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -39,7 +42,7 @@ type staticErrRunner struct {
 
 func (r staticErrRunner) Model() string { return r.model }
 
-func (r staticErrRunner) Run(_ context.Context, _ trigger.PullRequest, _ func(string)) error {
+func (r staticErrRunner) Run(_ context.Context, _ trigger.PullRequest, _ prompt.File, _ func(string)) error {
 	return r.err
 }
 
@@ -51,7 +54,7 @@ type streamingRunner struct {
 
 func (r streamingRunner) Model() string { return r.model }
 
-func (r streamingRunner) Run(ctx context.Context, _ trigger.PullRequest, emit func(string)) error {
+func (r streamingRunner) Run(ctx context.Context, _ trigger.PullRequest, _ prompt.File, emit func(string)) error {
 	for _, line := range r.lines {
 		emit(line)
 	}
@@ -61,6 +64,20 @@ func (r streamingRunner) Run(ctx context.Context, _ trigger.PullRequest, emit fu
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// testPrompt writes a prompt file and opens it.
+func testPrompt(t *testing.T) prompt.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "claude.md")
+	if err := os.WriteFile(path, []byte("Review PR"), 0o600); err != nil {
+		t.Fatalf("write prompt file: %v", err)
+	}
+	file, err := prompt.Open(path)
+	if err != nil {
+		t.Fatalf("prompt.Open: %v", err)
+	}
+	return file
 }
 
 func TestModelDisplaysTasksErrorsAndPrettyLogs(t *testing.T) {
@@ -97,6 +114,7 @@ func TestModelDisplaysTasksErrorsAndPrettyLogs(t *testing.T) {
 
 	events := make(chan loop.Event, 8)
 	l, err := loop.New(&singlePollSource{pr: pr, sent: false}, staticErrRunner{model: "claude-opus-5-5", err: errSampleCommand}, loop.Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -254,6 +272,7 @@ func TestModelRendersTrailingOutputWhileRunningAndClearsOnFinish(t *testing.T) {
 	}
 
 	l, err := loop.New(&singlePollSource{pr: pr, sent: false}, runner, loop.Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,

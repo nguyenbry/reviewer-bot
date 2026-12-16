@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -106,9 +107,10 @@ func (r *CommandRunner) Available(_ context.Context) error {
 }
 
 // Run executes the command under ctx, passing PR metadata via REVIEW_BOT_*
-// environment variables and streaming stdout lines to emit when non-nil. If ctx
-// expires or is canceled, Run kills the command's entire process group.
-func (r *CommandRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error {
+// environment variables and streaming stdout lines to emit when non-nil. The
+// command is fixed, so it ignores the prompt file. If ctx expires or is
+// canceled, Run kills the command's entire process group.
+func (r *CommandRunner) Run(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(line string)) error {
 	stderr := limitedBuffer{
 		buf:   bytes.Buffer{},
 		limit: maxStderrBytes,

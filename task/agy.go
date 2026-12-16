@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -26,29 +27,17 @@ var ErrAgyResult = errors.New("agy reported error")
 // to os.DevNull; stdout NDJSON events are condensed into ephemeral progress
 // lines, and stderr is captured into a bounded 4 KiB buffer for failure detail.
 type AgyRunner struct {
-	promptFile string
-	binary     string
+	binary string
 }
 
-// NewAgyRunner validates that promptFile exists and contains a non-empty prompt
-// message, returning an AgyRunner targeting gemini-4-neon-xhigh.
-func NewAgyRunner(promptFile string) (*AgyRunner, error) {
-	path := strings.TrimSpace(promptFile)
-	if path == "" {
-		return nil, ErrEmptyPromptFile
-	}
-	if _, err := readPromptMessage(path); err != nil {
-		return nil, err
-	}
-	return &AgyRunner{
-		promptFile: path,
-		binary:     agyBinary,
-	}, nil
+// NewAgyRunner returns an AgyRunner that runs agy from PATH.
+func NewAgyRunner() *AgyRunner {
+	return &AgyRunner{binary: agyBinary}
 }
 
-// Command returns a short label identifying this runner.
-func (r *AgyRunner) Command() string {
-	return fmt.Sprintf("%s -p (%s)", r.binary, r.promptFile)
+// label names one run in process errors.
+func (r *AgyRunner) label(file prompt.File) string {
+	return fmt.Sprintf("%s -p (%s)", r.binary, file)
 }
 
 // Model returns the pinned Antigravity model identifier.
@@ -62,15 +51,15 @@ func (r *AgyRunner) Available(ctx context.Context) error {
 	return checkCLIAvailable(ctx, r.binary)
 }
 
-// Run reads the current prompt message from disk and executes agy in headless
+// Run reads the current text of file and executes agy in headless
 // stream-json mode. Stdin connects to os.DevNull.
-func (r *AgyRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error {
-	prompt, err := buildReviewPrompt(r.promptFile, r.RunningInString(), pr)
+func (r *AgyRunner) Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(line string)) error {
+	text, err := file.Render(pr, r.RunningInString())
 	if err != nil {
 		return err
 	}
 	args := []string{
-		"-p", prompt,
+		"-p", text,
 		"--dangerously-skip-permissions",
 		"--model", agyModel,
 		"--output-format", "stream-json",
@@ -103,7 +92,7 @@ func (r *AgyRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(l
 		}
 	}
 
-	runErr := runProcess(ctx, r.binary, args, r.Command(), prEnv(pr), onStdout, &stderr)
+	runErr := runProcess(ctx, r.binary, args, r.label(file), prEnv(pr), onStdout, &stderr)
 	if runErr != nil {
 		if exitErr, ok := errors.AsType[*ExitError](runErr); ok && exitErr.Stderr == "" && resultErrMsg != "" {
 			return &ExitError{

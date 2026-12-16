@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -23,34 +24,22 @@ var ErrClaudeResult = errors.New("claude reported error")
 // ClaudeRunner runs `claude -p --dangerously-skip-permissions --model
 // claude-opus-5-5 --effort xhigh --output-format stream-json --verbose
 // "The PR number is <pr-number>. <message>"` for each triggered pull request,
-// reading the prompt message from a text file in the repo. Stdin attaches
-// directly to os.DevNull; stdout is streamed as NDJSON into ephemeral
-// single-line progress updates, and stderr is captured into a bounded 4 KiB
-// buffer so non-zero exits surface the actual failure reason.
+// reading the message from the run's prompt file. Stdin attaches directly to
+// os.DevNull; stdout is streamed as NDJSON into ephemeral single-line progress
+// updates, and stderr is captured into a bounded 4 KiB buffer so non-zero exits
+// surface the actual failure reason.
 type ClaudeRunner struct {
-	promptFile string
-	binary     string
+	binary string
 }
 
-// NewClaudeRunner validates that promptFile exists and contains a non-empty
-// prompt message, returning a ClaudeRunner ready to run against `claude`.
-func NewClaudeRunner(promptFile string) (*ClaudeRunner, error) {
-	path := strings.TrimSpace(promptFile)
-	if path == "" {
-		return nil, ErrEmptyPromptFile
-	}
-	if _, err := readPromptMessage(path); err != nil {
-		return nil, err
-	}
-	return &ClaudeRunner{
-		promptFile: path,
-		binary:     claudeBinary,
-	}, nil
+// NewClaudeRunner returns a ClaudeRunner that runs claude from PATH.
+func NewClaudeRunner() *ClaudeRunner {
+	return &ClaudeRunner{binary: claudeBinary}
 }
 
-// Command returns a short label identifying this runner for the TUI and logs.
-func (r *ClaudeRunner) Command() string {
-	return fmt.Sprintf("%s -p (%s)", r.binary, r.promptFile)
+// label names one run in process errors.
+func (r *ClaudeRunner) label(file prompt.File) string {
+	return fmt.Sprintf("%s -p (%s)", r.binary, file)
 }
 
 // Model returns the pinned Claude model identifier.
@@ -64,7 +53,7 @@ func (r *ClaudeRunner) Available(ctx context.Context) error {
 	return checkCLIAvailable(ctx, r.binary)
 }
 
-// Run reads the current prompt message from disk and executes:
+// Run reads the current text of file and executes:
 //
 //	claude -p --dangerously-skip-permissions --model claude-opus-5-5 --effort xhigh \
 //	  --output-format stream-json --verbose "The PR number is <pr-number>. <message>"
@@ -72,8 +61,8 @@ func (r *ClaudeRunner) Available(ctx context.Context) error {
 // Stdin connects to os.DevNull. Stdout NDJSON events are parsed into concise
 // status lines for emit (when non-nil) and inspected for result errors; a
 // bounded stderr snippet is captured to explain non-zero exits.
-func (r *ClaudeRunner) Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error {
-	prompt, err := buildReviewPrompt(r.promptFile, r.RunningInString(), pr)
+func (r *ClaudeRunner) Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(line string)) error {
+	text, err := file.Render(pr, r.RunningInString())
 	if err != nil {
 		return err
 	}
@@ -84,7 +73,7 @@ func (r *ClaudeRunner) Run(ctx context.Context, pr trigger.PullRequest, emit fun
 		"--effort", claudeEffort,
 		"--output-format", "stream-json",
 		"--verbose",
-		prompt,
+		text,
 	}
 
 	stderr := limitedBuffer{
@@ -109,7 +98,7 @@ func (r *ClaudeRunner) Run(ctx context.Context, pr trigger.PullRequest, emit fun
 		}
 	}
 
-	runErr := runProcess(ctx, r.binary, args, r.Command(), prEnv(pr), onStdout, &stderr)
+	runErr := runProcess(ctx, r.binary, args, r.label(file), prEnv(pr), onStdout, &stderr)
 	if runErr != nil {
 		if exitErr, ok := errors.AsType[*ExitError](runErr); ok && exitErr.Stderr == "" && resultErrMsg != "" {
 			return &ExitError{

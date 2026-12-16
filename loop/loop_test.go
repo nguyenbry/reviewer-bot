@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -36,8 +39,22 @@ type runnerFunc func(ctx context.Context, pr trigger.PullRequest, emit func(line
 
 func (runnerFunc) Model() string { return "test-model" }
 
-func (f runnerFunc) Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error {
+func (f runnerFunc) Run(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(line string)) error {
 	return f(ctx, pr, emit)
+}
+
+// testPrompt writes a prompt file and opens it.
+func testPrompt(t *testing.T) prompt.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "claude.md")
+	if err := os.WriteFile(path, []byte("Review PR"), 0o600); err != nil {
+		t.Fatalf("write prompt file: %v", err)
+	}
+	file, err := prompt.Open(path)
+	if err != nil {
+		t.Fatalf("prompt.Open: %v", err)
+	}
+	return file
 }
 
 func mustPR(t *testing.T, number int) trigger.PullRequest {
@@ -94,6 +111,7 @@ func TestLoopRespectsConcurrencyLimitAndFIFOQueue(t *testing.T) {
 	var startOrder []int
 
 	l, err := New(src, runner, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
@@ -193,6 +211,7 @@ func TestLoopDeduplicatesActiveIdempotencyKey(t *testing.T) {
 	})
 
 	l, err := New(src, runner, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   15 * time.Millisecond,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
@@ -258,6 +277,7 @@ func TestLoopEnforcesPerTaskTimeout(t *testing.T) {
 
 	errored := make(chan Task, 1)
 	l, err := New(src, runner, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    60 * time.Millisecond,
@@ -311,6 +331,7 @@ func TestLoopSurfacesPollErrorsAndKeepsListening(t *testing.T) {
 	succeededCh := make(chan Task, 1)
 
 	l, err := New(src, runner, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   15 * time.Millisecond,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -389,6 +410,7 @@ func TestLoopStreamsBoundedTrailingOutputAndClearsOnFinish(t *testing.T) {
 
 	wantTail := []string{"line 4", "line 5", "line 6", "line 7", "line 8"}
 	l, err := New(src, runner, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -481,6 +503,7 @@ func TestLoopManualEnqueueRespectsQueueLimitAndDedup(t *testing.T) {
 	completed := 0
 
 	l, err := New(src, runner, Config{
+		Prompt:         testPrompt(t),
 		PollInterval:   time.Hour,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,

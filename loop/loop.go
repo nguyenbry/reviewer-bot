@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -30,6 +31,8 @@ var (
 	ErrInvalidConcurrency = errors.New("max concurrency must be at least 1")
 	// ErrInvalidTaskTimeout reports a non-positive per-task timeout.
 	ErrInvalidTaskTimeout = errors.New("task timeout must be positive")
+	// ErrNoPrompt reports a missing prompt file.
+	ErrNoPrompt = errors.New("prompt file is required")
 )
 
 // Source polls for newly eligible pull requests.
@@ -37,14 +40,14 @@ type Source interface {
 	Poll(ctx context.Context) ([]trigger.PullRequest, error)
 }
 
-// Runner executes a single task for an eligible pull request. Model returns a
-// short identifier for the model or command being run. Returning nil marks the
+// Runner executes one prompt file against an eligible pull request. Model returns
+// a short identifier for the model or command being run. Returning nil marks the
 // task as succeeded; returning a non-nil error marks it as errored. emit may be
 // called with short single-line progress updates while running; it is safe to
 // ignore and never blocks the caller.
 type Runner interface {
 	Model() string
-	Run(ctx context.Context, pr trigger.PullRequest, emit func(line string)) error
+	Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(line string)) error
 }
 
 // Router selects which Runner handles each triggered pull request.
@@ -70,6 +73,7 @@ func SingleRunner(r Runner) Router {
 
 // Config configures a Loop.
 type Config struct {
+	Prompt         prompt.File
 	PollInterval   time.Duration
 	MaxConcurrency int
 	TaskTimeout    time.Duration
@@ -81,6 +85,7 @@ type Config struct {
 type Loop struct {
 	source         Source
 	router         Router
+	prompt         prompt.File
 	pollInterval   time.Duration
 	maxConcurrency int
 	taskTimeout    time.Duration
@@ -106,6 +111,9 @@ func NewWithRouter(source Source, router Router, cfg Config) (*Loop, error) {
 	if router == nil {
 		return nil, ErrNilRunner
 	}
+	if cfg.Prompt == (prompt.File{}) {
+		return nil, ErrNoPrompt
+	}
 	if cfg.PollInterval <= 0 {
 		return nil, ErrInvalidPollInterval
 	}
@@ -119,6 +127,7 @@ func NewWithRouter(source Source, router Router, cfg Config) (*Loop, error) {
 	return &Loop{
 		source:         source,
 		router:         router,
+		prompt:         cfg.Prompt,
 		pollInterval:   cfg.PollInterval,
 		maxConcurrency: cfg.MaxConcurrency,
 		taskTimeout:    cfg.TaskTimeout,
@@ -352,7 +361,7 @@ func (l *Loop) Run(ctx context.Context) error {
 				emitLine := func(line string) {
 					ring.push(line, snapshot.id, outCh)
 				}
-				err := chosen.Run(taskCtx, snapshot.pr, emitLine)
+				err := chosen.Run(taskCtx, snapshot.pr, l.prompt, emitLine)
 				doneCh <- completion{
 					id:         snapshot.id,
 					key:        snapshot.pr.IdempotencyKey(),

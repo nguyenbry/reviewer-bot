@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -120,7 +121,7 @@ func (r stubAvailableRunner) Model() string { return r.model }
 
 func (r stubAvailableRunner) Available(_ context.Context) error { return r.availableErr }
 
-func (r stubAvailableRunner) Run(_ context.Context, _ trigger.PullRequest, _ func(string)) error {
+func (r stubAvailableRunner) Run(_ context.Context, _ trigger.PullRequest, _ prompt.File, _ func(string)) error {
 	return nil
 }
 

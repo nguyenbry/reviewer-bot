@@ -16,8 +16,8 @@ Owns all GitHub polling and PR readiness detection (lightweight GitHub REST clie
 
 A task is a single local process execution kicked off for a triggered PR.
 
-- **Command-agnostic runner interface:** Consumers depend on `loop.Runner` (`Model() string` and `Run(ctx, trigger.PullRequest, emit func(string)) error`) and `loop.Router` (`Select(trigger.PullRequest) Runner`). Multiple implementers plug in without changing the loop or queue. Each runner also exposes `RunningInString() string` (injected into prompts as `The PR number is <pr-number>. You're running in the \`<mode>\` mode. <message>`) and `Available(ctx) error` for startup probing.
-- **Prompt placeholder (`task/prompt.go`):** All three runners build their prompt with `buildReviewPrompt`, which replaces every `{{repo}}` in the prompt file with the pull request's `owner/repo`. One prompt file serves every repo in `GITHUB_REPOS`.
+- **Command-agnostic runner interface:** Consumers depend on `loop.Runner` (`Model() string` and `Run(ctx, trigger.PullRequest, prompt.File, emit func(string)) error`) and `loop.Router` (`Select(trigger.PullRequest) Runner`). Multiple implementers plug in without changing the loop or queue. Each runner also exposes `RunningInString() string` (injected into prompts as `The PR number is <pr-number>. You're running in the \`<mode>\` mode. <message>`) and `Available(ctx) error` for startup probing.
+- **Prompt files (`prompt/`):** `prompt.Open` checks a file at startup, and `prompt.File.Render` reads its text again for every run, replaces every `{{repo}}` with the pull request's `owner/repo`, and adds the PR number and mode. The loop passes the file into each run, so runners hold no prompt of their own.
 - **`CommandRunner`:** Runs any arbitrary local command (includes `NewEchoRunner()` for `echo 1` testing) and captures bounded stderr.
 - **`AgyRunner` (weight 2, `agy -p`):** Reads the editable prompt message from `CLAUDE_PROMPT_FILE` (e.g. `prompts/review.example.md`) fresh on every run and invokes:
   ```text
@@ -43,7 +43,7 @@ A task is a single local process execution kicked off for a triggered PR.
 
 ### Concurrency, Queue & Idempotency (`loop/`)
 
-- Consumer-defined interfaces: `Source` (`Poll(ctx) ([]trigger.PullRequest, error)`), `Runner` (`Model() string`, `Run(ctx, trigger.PullRequest, emit func(string)) error`), and `Router` (`Select(trigger.PullRequest) Runner`).
+- Consumer-defined interfaces: `Source` (`Poll(ctx) ([]trigger.PullRequest, error)`), `Runner` (`Model() string`, `Run(ctx, trigger.PullRequest, prompt.File, emit func(string)) error`), and `Router` (`Select(trigger.PullRequest) Runner`).
 - `WeightedRouter` normalizes entry weights by their GCD and selects runners randomly according to the resulting probabilities. At startup, `selectAvailableRunners` probes `AgyRunner` (weight 2), `ClaudeRunner` (weight 1), and `CodexRunner` (weight 1) concurrently, drops any unavailable CLIs (logging warnings in the TUI), crashes if zero CLIs are available, and re-proportionalizes the remaining weights automatically (e.g., `2/4 · 1/4 · 1/4` with all three, `2/3 · 1/3` if `codex` is missing, `1/2 · 1/2` if `agy` is missing, or `1/1` if only one is available). `SingleRunner` adapts a single `Runner` when no split is needed.
 - Single-owner coordinator (`Loop.Run(ctx)`): one poller goroutine feeds `pollCh` without overlapping polls; the coordinator owns the ephemeral in-memory FIFO queue, `active` idempotency-key map, and `running` count with no mutexes; up to `MAX_CONCURRENCY` workers run concurrently (designed for ~4–5 max concurrent runners). Each queued task records the model chosen by the `Router` on `Task.Model()`.
 - Active idempotency deduplication skips duplicate triggers when a task for the same `<owner>/<name>#<number>` is already `Pending` or `Running`.

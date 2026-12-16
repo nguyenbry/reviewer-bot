@@ -74,7 +74,7 @@ func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 	stdin := bytes.NewBufferString("q")
 	var stdout bytes.Buffer
 
-	if err := run(t.Context(), stdin, &stdout, []string{"TERM=xterm-256color"}, cfg, src, nil, loop.SingleRunner(runner), runner.Model(), nil); err != nil {
+	if err := run(t.Context(), stdin, &stdout, []string{"TERM=xterm-256color"}, cfg, src, nil, loop.SingleRunner(runner), testPrompt(t), runner.Model(), nil); err != nil {
 		t.Fatalf("run() error = %v", err)
 	}
 }

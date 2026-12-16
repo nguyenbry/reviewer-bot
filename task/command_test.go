@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -27,6 +28,20 @@ func testPR(t *testing.T) trigger.PullRequest {
 	return pr
 }
 
+// testPrompt writes text to a prompt file and opens it.
+func testPrompt(t *testing.T, text string) prompt.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "claude.md")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatalf("write prompt file: %v", err)
+	}
+	file, err := prompt.Open(path)
+	if err != nil {
+		t.Fatalf("prompt.Open: %v", err)
+	}
+	return file
+}
+
 func TestEchoRunnerSucceeds(t *testing.T) {
 	t.Parallel()
 
@@ -41,7 +56,7 @@ func TestEchoRunnerSucceeds(t *testing.T) {
 		t.Fatalf("Available() error = %v", err)
 	}
 	var lines []string
-	if err := runner.Run(t.Context(), testPR(t), func(line string) {
+	if err := runner.Run(t.Context(), testPR(t), testPrompt(t, "Review PR"), func(line string) {
 		lines = append(lines, line)
 	}); err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -59,7 +74,7 @@ func TestCommandRunnerNonZeroExitCapturesStderr(t *testing.T) {
 		t.Fatalf("NewCommandRunner: %v", err)
 	}
 
-	runErr := runner.Run(t.Context(), testPR(t), nil)
+	runErr := runner.Run(t.Context(), testPR(t), testPrompt(t, "Review PR"), nil)
 	if !errors.Is(runErr, ErrNonZeroExit) {
 		t.Fatalf("Run() error = %v, want ErrNonZeroExit", runErr)
 	}
@@ -87,7 +102,7 @@ func TestCommandRunnerTimeoutKillsProcessGroup(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	runErr := runner.Run(ctx, testPR(t), nil)
+	runErr := runner.Run(ctx, testPR(t), testPrompt(t, "Review PR"), nil)
 	elapsed := time.Since(start)
 
 	if !errors.Is(runErr, ErrTimedOut) || !errors.Is(runErr, context.DeadlineExceeded) {
@@ -127,7 +142,7 @@ func TestCommandRunnerMissingBinary(t *testing.T) {
 		t.Fatalf("Available() error = %v, want ErrUnavailable", err)
 	}
 
-	runErr := runner.Run(t.Context(), testPR(t), nil)
+	runErr := runner.Run(t.Context(), testPR(t), testPrompt(t, "Review PR"), nil)
 	if runErr == nil {
 		t.Fatal("expected error for missing binary")
 	}

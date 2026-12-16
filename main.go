@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -13,11 +14,10 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/task"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
-
-const maxModelCandidates = 3
 
 type prLister interface {
 	ListRecent(ctx context.Context, limit int) ([]trigger.Summary, error)
@@ -55,31 +55,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	candidates := make([]runnerCandidate, 0, maxModelCandidates)
-	if cfg.agyWeight > 0 {
-		agyRunner, err := task.NewAgyRunner(cfg.claudePromptFile)
-		if err != nil {
-			stderrLogger.Fatal("failed to initialize agy runner", "err", err)
-		}
-		candidates = append(candidates, runnerCandidate{runner: agyRunner, weight: cfg.agyWeight})
-	}
-	if cfg.claudeWeight > 0 {
-		claudeRunner, err := task.NewClaudeRunner(cfg.claudePromptFile)
-		if err != nil {
-			stderrLogger.Fatal("failed to initialize claude runner", "err", err)
-		}
-		candidates = append(candidates, runnerCandidate{runner: claudeRunner, weight: cfg.claudeWeight})
-	}
-	if cfg.codexWeight > 0 {
-		codexRunner, err := task.NewCodexRunner(cfg.claudePromptFile)
-		if err != nil {
-			stderrLogger.Fatal("failed to initialize codex runner", "err", err)
-		}
-		candidates = append(candidates, runnerCandidate{runner: codexRunner, weight: cfg.codexWeight})
+	promptFile, err := prompt.Open(cfg.claudePromptFile)
+	if err != nil {
+		stderrLogger.Fatal("invalid prompt file", "err", err)
 	}
 
 	cliCtx, cancelCLI := context.WithTimeout(context.Background(), cliAvailabilityTimeout)
-	router, skippedCLIs, err := selectAvailableRunners(cliCtx, candidates)
+	router, skippedCLIs, err := selectAvailableRunners(cliCtx, enabledRunners(cfg))
 	cancelCLI()
 	if err != nil {
 		stderrLogger.Fatal("no review CLI available", "err", err)
@@ -92,10 +74,20 @@ func main() {
 		stderrLogger.Fatal("gh preflight failed", "err", err)
 	}
 
-	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, router.Summary(), skippedCLIs); err != nil {
+	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, promptFile, router.Summary(), skippedCLIs); err != nil {
 		stderrLogger.Error("reviewer-bot exited with error", "err", err)
 		os.Exit(1)
 	}
+}
+
+// enabledRunners returns every runner whose configured weight is above 0.
+func enabledRunners(cfg appConfig) []runnerCandidate {
+	all := []runnerCandidate{
+		{runner: task.NewAgyRunner(), weight: cfg.agyWeight},
+		{runner: task.NewClaudeRunner(), weight: cfg.claudeWeight},
+		{runner: task.NewCodexRunner(), weight: cfg.codexWeight},
+	}
+	return slices.DeleteFunc(all, func(c runnerCandidate) bool { return c.weight == 0 })
 }
 
 func newLogger(w io.Writer, profile colorprofile.Profile) *log.Logger {
@@ -118,6 +110,7 @@ func run(
 	source loop.Source,
 	lister prLister,
 	router loop.Router,
+	promptFile prompt.File,
 	modelLabel string,
 	skippedCLIs []skippedCLI,
 ) error {
@@ -129,6 +122,7 @@ func run(
 
 	var p *tea.Program
 	runnerLoop, err := loop.NewWithRouter(source, router, loop.Config{
+		Prompt:         promptFile,
 		PollInterval:   cfg.pollInterval,
 		MaxConcurrency: cfg.maxConcurrency,
 		TaskTimeout:    cfg.taskTimeout,
