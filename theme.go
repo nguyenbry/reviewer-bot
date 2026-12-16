@@ -35,10 +35,6 @@ var (
 	emerald = rgb{r: 52, g: 211, b: 153}
 	rose    = rgb{r: 251, g: 113, b: 133}
 	amber   = rgb{r: 251, g: 191, b: 36}
-
-	// ring is the app's signature gradient. It wraps around, so it can drift
-	// forever without a visible jump.
-	ring = [...]rgb{violet, fuchsia, sky}
 )
 
 // mix returns the color t of the way from c to other, with t held to 0..1.
@@ -50,18 +46,19 @@ func (c rgb) mix(other rgb, t float64) rgb {
 	return rgb{r: channel(c.r, other.r), g: channel(c.g, other.g), b: channel(c.b, other.b)}
 }
 
-// ringAt returns the ring's color at pos, where every whole number is the same
-// point on it.
-func ringAt(pos float64) rgb {
-	scaled := (pos - math.Floor(pos)) * float64(len(ring))
-	i := int(scaled)
-	return ring[i%len(ring)].mix(ring[(i+1)%len(ring)], scaled-float64(i))
-}
+// ring is a gradient that wraps around, so it can drift forever without a
+// visible jump.
+type ring [3]rgb
 
-// bump is 1 at center and falls off smoothly to 0 within a few times reach.
-func bump(x, center, reach float64) float64 {
-	d := (x - center) / reach
-	return math.Exp(-d * d)
+// aurora is the app's signature gradient.
+var aurora = ring{violet, fuchsia, sky}
+
+// at returns the ring's color at pos, where every whole number is the same
+// point on it.
+func (r ring) at(pos float64) rgb {
+	scaled := (pos - math.Floor(pos)) * float64(len(r))
+	i := int(scaled)
+	return r[i%len(r)].mix(r[(i+1)%len(r)], scaled-float64(i))
 }
 
 // brush writes colored cells, repeating a color code only when it changes. It
@@ -155,17 +152,6 @@ func onBackground(c rgb, s string) string {
 
 func link(url, s string) string { return ansi.SetHyperlink(url) + s + ansi.ResetHyperlink() }
 
-// shimmer draws s in base with a band of light sweeping across it.
-func shimmer(s string, base, light rgb, seconds float64) string {
-	const (
-		speed = 26.0
-		reach = 5.0
-		rest  = 22.0
-	)
-	center := math.Mod(seconds*speed, float64(utf8.RuneCountInString(s))+rest)
-	return paint(s, func(i int) rgb { return base.mix(light, bump(float64(i), center, reach)) })
-}
-
 // wave draws two layers of drifting hills, rows high, as background scenery.
 func wave(width, rows int, seconds float64) []string {
 	const (
@@ -201,8 +187,8 @@ func wave(width, rows int, seconds float64) []string {
 		columns[x] = column{
 			near:    height(x, nearHills),
 			far:     height(x, farHills),
-			nearHue: ringAt(hue),
-			farHue:  ringAt(hue + hueGap),
+			nearHue: aurora.at(hue),
+			farHue:  aurora.at(hue + hueGap),
 		}
 	}
 
@@ -227,12 +213,6 @@ func wave(width, rows int, seconds float64) []string {
 		lines = append(lines, b.String())
 	}
 	return lines
-}
-
-// wordmark is "reviewer-bot" in two rows of half blocks.
-var wordmark = [...]string{
-	"█▀█ █▀▀ █ █ █ █▀▀ █ █ █ █▀▀ █▀█ ▄▄ █▄▄ █▀█ ▀█▀",
-	"█▀▄ ██▄ ▀▄▀ █ ██▄ ▀▄▀▄▀ ██▄ █▀▄    █▄█ █▄█  █ ",
 }
 
 // modelLook is how one model family appears everywhere in the TUI.

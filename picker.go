@@ -239,7 +239,7 @@ func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, refWi
 		refColor, titleColor = emerald, slate200
 	}
 	if focused {
-		bar = tint(ringAt(m.seconds()*barDrift), "▌")
+		bar = tint(aurora.at(m.seconds()*barDrift), "▌")
 		refColor, titleColor = refColor.mix(white, lift*2), white
 	}
 

@@ -267,7 +267,7 @@ func (m model) timeoutBar(t loop.Task) string {
 		bar += "╸"
 	}
 	filled := paint(bar, func(i int) rgb {
-		c := ringAt(float64(i)/stretch - m.seconds()*drift)
+		c := aurora.at(float64(i)/stretch - m.seconds()*drift)
 		c = c.mix(amber, (used-warmFrom)/(warmTo-warmFrom))
 		return c.mix(rose, (used-warmTo)/(1-warmTo))
 	})

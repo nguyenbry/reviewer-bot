@@ -156,7 +156,7 @@ func (m model) logoColor(x, y int) rgb {
 		edge     = 8.0
 	)
 	lit := m.seconds() / revealTime.Seconds() * litWidth
-	c := ringAt(float64(x+slant*y)/stretch - m.seconds()*drift)
+	c := aurora.at(float64(x+slant*y)/stretch - m.seconds()*drift)
 	return ink.mix(c, (lit-float64(x))/edge)
 }
 
@@ -221,7 +221,7 @@ func (m model) slots(running int) string {
 	var b strings.Builder
 	for i := range m.maxConcur {
 		if i < running {
-			b.WriteString(tint(ringAt(float64(i)*spacing-m.seconds()*spacing), "● "))
+			b.WriteString(tint(aurora.at(float64(i)*spacing-m.seconds()*spacing), "● "))
 		} else {
 			b.WriteString(tint(slate600, "○ "))
 		}
@@ -253,7 +253,7 @@ func (m model) hairline(width int, g taskGroups) string {
 	head := math.Mod(m.seconds()*speed, float64(width+rest))
 	pulseColor, pulse := m.pulse(g)
 	return paint(strings.Repeat("─", width), func(i int) rgb {
-		hue := ringAt(float64(i)/stretch - m.seconds()*drift)
+		hue := aurora.at(float64(i)/stretch - m.seconds()*drift)
 		c := slate700.mix(hue, base)
 		if behind := head - float64(i); len(g.running) > 0 && behind >= 0 {
 			c = c.mix(hue.mix(white, math.Exp(-behind)), math.Exp(-behind/tail))
@@ -287,7 +287,7 @@ func (m model) panel(title, hint string, body []string, width, rows int, look bo
 		minFill = 2
 	)
 	edge := func(x, y int) rgb {
-		hue := ringAt(float64(x+slant*y)/stretch - m.seconds()*drift)
+		hue := aurora.at(float64(x+slant*y)/stretch - m.seconds()*drift)
 		return slate700.mix(hue, look.energy).mix(look.pulseColor, look.pulse)
 	}
 	stroke := func(s string, x, y int) string {
