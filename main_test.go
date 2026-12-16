@@ -61,6 +61,9 @@ func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 		maxConcurrency:   2,
 		taskTimeout:      5 * time.Second,
 		claudePromptFile: "prompts/claude.md",
+		agyWeight:        defaultAgyWeight,
+		claudeWeight:     defaultClaudeWeight,
+		codexWeight:      defaultCodexWeight,
 	}
 	src := &stubSource{
 		called: atomic.Int32{},

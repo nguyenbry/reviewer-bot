@@ -10,9 +10,17 @@ import (
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
+const (
+	defaultAgyWeight    = 2
+	defaultClaudeWeight = 1
+	defaultCodexWeight  = 1
+)
+
 var (
-	errMissingEnvVar = errors.New("required environment variable is missing")
-	errInvalidEnvInt = errors.New("must be a positive integer")
+	errMissingEnvVar     = errors.New("required environment variable is missing")
+	errInvalidEnvInt     = errors.New("must be a positive integer")
+	errInvalidWeightEnv  = errors.New("must be a non-negative integer")
+	errAllModelsDisabled = errors.New("at least one model weight must be positive")
 )
 
 type appConfig struct {
@@ -22,6 +30,9 @@ type appConfig struct {
 	maxConcurrency   int
 	taskTimeout      time.Duration
 	claudePromptFile string
+	agyWeight        int
+	claudeWeight     int
+	codexWeight      int
 }
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
@@ -71,6 +82,26 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		errs = append(errs, err)
 	}
 
+	weightErrs := 0
+	agyWeight, err := optionalNonNegativeIntEnv(getenv, "AGY_WEIGHT", defaultAgyWeight)
+	if err != nil {
+		errs = append(errs, err)
+		weightErrs++
+	}
+	claudeWeight, err := optionalNonNegativeIntEnv(getenv, "CLAUDE_WEIGHT", defaultClaudeWeight)
+	if err != nil {
+		errs = append(errs, err)
+		weightErrs++
+	}
+	codexWeight, err := optionalNonNegativeIntEnv(getenv, "CODEX_WEIGHT", defaultCodexWeight)
+	if err != nil {
+		errs = append(errs, err)
+		weightErrs++
+	}
+	if weightErrs == 0 && agyWeight == 0 && claudeWeight == 0 && codexWeight == 0 {
+		errs = append(errs, errAllModelsDisabled)
+	}
+
 	if err := errors.Join(errs...); err != nil {
 		return appConfig{}, err
 	}
@@ -82,6 +113,9 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		maxConcurrency:   maxConcur,
 		taskTimeout:      time.Duration(timeoutSecs) * time.Second,
 		claudePromptFile: promptFile,
+		agyWeight:        agyWeight,
+		claudeWeight:     claudeWeight,
+		codexWeight:      codexWeight,
 	}, nil
 }
 
@@ -101,6 +135,18 @@ func requirePositiveIntEnv(getenv func(string) string, key string) (int, error) 
 	val, err := strconv.Atoi(raw)
 	if err != nil || val <= 0 {
 		return 0, fmt.Errorf("%s=%q: %w", key, raw, errInvalidEnvInt)
+	}
+	return val, nil
+}
+
+func optionalNonNegativeIntEnv(getenv func(string) string, key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("%s=%q: %w", key, raw, errInvalidWeightEnv)
 	}
 	return val, nil
 }

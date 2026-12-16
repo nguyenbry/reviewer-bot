@@ -174,9 +174,9 @@ func TestSelectAvailableRunnersReproportionalizesWeights(t *testing.T) {
 			t.Parallel()
 
 			router, skipped, err := selectAvailableRunners(t.Context(), []runnerCandidate{
-				{runner: stubAvailableRunner{model: "gemini-4-neon-xhigh", availableErr: tc.agyErr}, weight: agyRouterWeight},
-				{runner: stubAvailableRunner{model: "claude-opus-5-5", availableErr: tc.claudeErr}, weight: claudeRouterWeight},
-				{runner: stubAvailableRunner{model: "gpt-6.3-astra", availableErr: tc.codexErr}, weight: codexRouterWeight},
+				{runner: stubAvailableRunner{model: "gemini-4-neon-xhigh", availableErr: tc.agyErr}, weight: defaultAgyWeight},
+				{runner: stubAvailableRunner{model: "claude-opus-5-5", availableErr: tc.claudeErr}, weight: defaultClaudeWeight},
+				{runner: stubAvailableRunner{model: "gpt-6.3-astra", availableErr: tc.codexErr}, weight: defaultCodexWeight},
 			})
 			if err != nil {
 				t.Fatalf("selectAvailableRunners() error = %v", err)
@@ -195,9 +195,9 @@ func TestSelectAvailableRunnersFailsWhenZeroAvailable(t *testing.T) {
 	t.Parallel()
 
 	_, skipped, err := selectAvailableRunners(t.Context(), []runnerCandidate{
-		{runner: stubAvailableRunner{model: "gemini-4-neon-xhigh", availableErr: errStubCLIUnavailable}, weight: agyRouterWeight},
-		{runner: stubAvailableRunner{model: "claude-opus-5-5", availableErr: errStubCLIUnavailable}, weight: claudeRouterWeight},
-		{runner: stubAvailableRunner{model: "gpt-6.3-astra", availableErr: errStubCLIUnavailable}, weight: codexRouterWeight},
+		{runner: stubAvailableRunner{model: "gemini-4-neon-xhigh", availableErr: errStubCLIUnavailable}, weight: defaultAgyWeight},
+		{runner: stubAvailableRunner{model: "claude-opus-5-5", availableErr: errStubCLIUnavailable}, weight: defaultClaudeWeight},
+		{runner: stubAvailableRunner{model: "gpt-6.3-astra", availableErr: errStubCLIUnavailable}, weight: defaultCodexWeight},
 	})
 	if !errors.Is(err, errNoAvailableCLIs) {
 		t.Fatalf("error = %v, want errNoAvailableCLIs", err)

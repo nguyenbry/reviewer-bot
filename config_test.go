@@ -38,6 +38,28 @@ func TestLoadConfigValid(t *testing.T) {
 	if cfg.pollInterval != 10*time.Second || cfg.maxConcurrency != 4 || cfg.taskTimeout != 45*time.Second || cfg.claudePromptFile != "prompts/claude.md" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
+	if cfg.agyWeight != defaultAgyWeight || cfg.claudeWeight != defaultClaudeWeight || cfg.codexWeight != defaultCodexWeight {
+		t.Fatalf("default weights = (%d,%d,%d), want (%d,%d,%d)",
+			cfg.agyWeight, cfg.claudeWeight, cfg.codexWeight,
+			defaultAgyWeight, defaultClaudeWeight, defaultCodexWeight)
+	}
+}
+
+func TestLoadConfigCustomModelWeights(t *testing.T) {
+	t.Parallel()
+
+	env := fullTestEnv()
+	env["AGY_WEIGHT"] = "0"
+	env["CLAUDE_WEIGHT"] = "3"
+	env["CODEX_WEIGHT"] = "1"
+
+	cfg, err := loadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("loadConfig() error = %v", err)
+	}
+	if cfg.agyWeight != 0 || cfg.claudeWeight != 3 || cfg.codexWeight != 1 {
+		t.Fatalf("weights = (%d,%d,%d), want (0,3,1)", cfg.agyWeight, cfg.claudeWeight, cfg.codexWeight)
+	}
 }
 
 func TestLoadConfigMissingAnyRequiredVarFails(t *testing.T) {
@@ -122,6 +144,25 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 			name:  "negative poll interval",
 			patch: map[string]string{"POLL_INTERVAL_SECONDS": "-5"},
 			want:  errInvalidEnvInt,
+		},
+		{
+			name:  "negative model weight",
+			patch: map[string]string{"AGY_WEIGHT": "-1"},
+			want:  errInvalidWeightEnv,
+		},
+		{
+			name:  "non-numeric model weight",
+			patch: map[string]string{"CODEX_WEIGHT": "off"},
+			want:  errInvalidWeightEnv,
+		},
+		{
+			name: "all models disabled",
+			patch: map[string]string{
+				"AGY_WEIGHT":    "0",
+				"CLAUDE_WEIGHT": "0",
+				"CODEX_WEIGHT":  "0",
+			},
+			want: errAllModelsDisabled,
 		},
 	}
 

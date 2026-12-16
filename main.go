@@ -17,11 +17,7 @@ import (
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
-const (
-	agyRouterWeight    = 2
-	claudeRouterWeight = 1
-	codexRouterWeight  = 1
-)
+const maxModelCandidates = 3
 
 type prLister interface {
 	ListRecent(ctx context.Context, limit int) ([]trigger.Summary, error)
@@ -59,27 +55,31 @@ func main() {
 		os.Exit(1)
 	}
 
-	agyRunner, err := task.NewAgyRunner(cfg.claudePromptFile)
-	if err != nil {
-		stderrLogger.Fatal("failed to initialize agy runner", "err", err)
+	candidates := make([]runnerCandidate, 0, maxModelCandidates)
+	if cfg.agyWeight > 0 {
+		agyRunner, err := task.NewAgyRunner(cfg.claudePromptFile)
+		if err != nil {
+			stderrLogger.Fatal("failed to initialize agy runner", "err", err)
+		}
+		candidates = append(candidates, runnerCandidate{runner: agyRunner, weight: cfg.agyWeight})
 	}
-
-	claudeRunner, err := task.NewClaudeRunner(cfg.claudePromptFile)
-	if err != nil {
-		stderrLogger.Fatal("failed to initialize claude runner", "err", err)
+	if cfg.claudeWeight > 0 {
+		claudeRunner, err := task.NewClaudeRunner(cfg.claudePromptFile)
+		if err != nil {
+			stderrLogger.Fatal("failed to initialize claude runner", "err", err)
+		}
+		candidates = append(candidates, runnerCandidate{runner: claudeRunner, weight: cfg.claudeWeight})
 	}
-
-	codexRunner, err := task.NewCodexRunner(cfg.claudePromptFile)
-	if err != nil {
-		stderrLogger.Fatal("failed to initialize codex runner", "err", err)
+	if cfg.codexWeight > 0 {
+		codexRunner, err := task.NewCodexRunner(cfg.claudePromptFile)
+		if err != nil {
+			stderrLogger.Fatal("failed to initialize codex runner", "err", err)
+		}
+		candidates = append(candidates, runnerCandidate{runner: codexRunner, weight: cfg.codexWeight})
 	}
 
 	cliCtx, cancelCLI := context.WithTimeout(context.Background(), cliAvailabilityTimeout)
-	router, skippedCLIs, err := selectAvailableRunners(cliCtx, []runnerCandidate{
-		{runner: agyRunner, weight: agyRouterWeight},
-		{runner: claudeRunner, weight: claudeRouterWeight},
-		{runner: codexRunner, weight: codexRouterWeight},
-	})
+	router, skippedCLIs, err := selectAvailableRunners(cliCtx, candidates)
 	cancelCLI()
 	if err != nil {
 		stderrLogger.Fatal("no review CLI available", "err", err)

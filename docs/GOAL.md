@@ -58,6 +58,10 @@ A task is a single local process execution kicked off for a triggered PR.
   - `MAX_CONCURRENCY` — maximum concurrent running tasks
   - `TASK_TIMEOUT_SECONDS` — per-task execution timeout in seconds
   - `CLAUDE_PROMPT_FILE` — path to the prompt markdown file read by the AI runners (copy `prompts/review.example.md` to a local gitignored file such as `prompts/claude.md`)
+- Optional model weight overrides (default `2`, `1`, `1`; set any to `0` to disable that model; setting all three to `0` fails fast on startup):
+  - `AGY_WEIGHT` — relative weight for `AgyRunner` (`gemini-4-neon-xhigh`)
+  - `CLAUDE_WEIGHT` — relative weight for `ClaudeRunner` (`claude-opus-5-5`)
+  - `CODEX_WEIGHT` — relative weight for `CodexRunner` (`gpt-6.3-astra`)
 - Bubble Tea v2 + Lip Gloss v2 alt-screen TUI wired with `trigger.Poller`, `loop.WeightedRouter` (`task.AgyRunner` + `task.ClaudeRunner` + `task.CodexRunner`), `loop.Loop`, and Charm `log/v2` pretty logs.
 - Displays the active model split in the header, task counts, live task rows (status badge, PR ref, color-coded model badge, elapsed duration, error detail), a poll error banner (auto-cleared on recovery), and a live pretty log panel (including the selected `model` on each task event).
 - Interactive PR picker (`p`): fetches the latest 20 open PRs across watched repos via `Poller.ListRecent` without mutating poller state, lets you multi-select with `space` (or `a` for all/none), and submits the selection on `enter` into `Loop.Enqueue` so the normal FIFO queue, `MAX_CONCURRENCY` cap, and active idempotency deduplication apply.
