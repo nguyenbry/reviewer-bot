@@ -3,6 +3,7 @@ package trigger
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -34,8 +35,9 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 	t.Parallel()
 
 	type fakePR struct {
-		Number int  `json:"number"`
-		Draft  bool `json:"draft"`
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Draft  bool   `json:"draft"`
 		Base   struct {
 			Repo struct {
 				ID      int64  `json:"id"`
@@ -47,6 +49,7 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 	makePR := func(num int, draft bool) fakePR {
 		pr := fakePR{
 			Number: num,
+			Title:  fmt.Sprintf("Change %d", num),
 			Draft:  draft,
 			Base: struct {
 				Repo struct {
@@ -133,6 +136,9 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 	}
 	if got[0].Repo().ID() != 42 || got[0].IdempotencyKey() != "acme/app#2" {
 		t.Fatalf("unexpected PR metadata: id=%d key=%q", got[0].Repo().ID(), got[0].IdempotencyKey())
+	}
+	if got[0].Title() != "Change 2" || got[1].Title() != "Change 3" {
+		t.Fatalf("titles = %q, %q, want them from GitHub", got[0].Title(), got[1].Title())
 	}
 
 	// Poll 3: 304 Not Modified -> no events.
@@ -316,5 +322,30 @@ func TestPollerListRecentSortsAndLimitsWithoutAffectingPollState(t *testing.T) {
 	}
 	if len(polled) != 0 {
 		t.Fatalf("first Poll after ListRecent emitted %v, want empty baseline", polled)
+	}
+}
+
+func TestPullRequestTitleAndURL(t *testing.T) {
+	t.Parallel()
+
+	repo, err := ParseRepo("acme/app")
+	if err != nil {
+		t.Fatalf("ParseRepo: %v", err)
+	}
+	pr, err := NewPullRequest(repo, 7)
+	if err != nil {
+		t.Fatalf("NewPullRequest: %v", err)
+	}
+	if got := pr.URL(); got != "https://github.com/acme/app/pull/7" {
+		t.Errorf("URL() = %q", got)
+	}
+
+	// Titles come from strangers and are drawn in a terminal.
+	titled := pr.WithTitle(" Fix\x1b]0;pwned\x07 the\nsync ")
+	if got := titled.Title(); got != "Fix ]0;pwned the sync" {
+		t.Errorf("Title() = %q, want control characters turned into spaces", got)
+	}
+	if titled.IdempotencyKey() != pr.IdempotencyKey() {
+		t.Error("a title changed the idempotency key")
 	}
 }

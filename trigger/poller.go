@@ -182,7 +182,7 @@ func (p *Poller) ListRecent(ctx context.Context, limit int) ([]Summary, error) {
 			}
 			enriched := repo.withMetadata(pr.Base.Repo.ID, pr.Base.Repo.HTMLURL)
 			summaries = append(summaries, NewSummary(
-				PullRequest{repo: enriched, number: pr.Number},
+				PullRequest{repo: enriched, number: pr.Number, title: ""},
 				pr.Title,
 				pr.User.Login,
 				pr.Draft,
@@ -252,7 +252,8 @@ func (p *Poller) pollRepo(ctx context.Context, state *repoState) ([]PullRequest,
 			eligible = append(eligible, PullRequest{
 				repo:   repo,
 				number: pr.Number,
-			})
+				title:  "",
+			}.WithTitle(pr.Title))
 		}
 	}
 
