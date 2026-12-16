@@ -456,6 +456,9 @@ func TestLoopStreamsBoundedTrailingOutputAndClearsOnFinish(t *testing.T) {
 		if len(task.Runs()[0].Output()) != 0 {
 			t.Fatalf("finished task retained output %q, want empty", task.Runs()[0].Output())
 		}
+		if got := task.Runs()[0].Printed(); got != 8 {
+			t.Fatalf("Printed() = %d, want all 8 lines counted and the blank ones left out", got)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for task completion")
 	}

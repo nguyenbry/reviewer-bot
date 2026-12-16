@@ -171,20 +171,22 @@ type completion struct {
 	err        error
 }
 
-// outputRing holds the latest MaxTrailingOutputLines for one run and
-// coalesces update notifications onto the coordinator's output channel so a
+// outputRing holds the latest MaxTrailingOutputLines for one run, counts all of
+// its lines, and coalesces update notifications onto the coordinator's output channel so a
 // noisy runner can never block on UI rendering.
 type outputRing struct {
-	mu    sync.Mutex
-	lines []string
-	dirty atomic.Bool
+	mu      sync.Mutex
+	lines   []string
+	printed int
+	dirty   atomic.Bool
 }
 
 func newOutputRing() *outputRing {
 	return &outputRing{
-		mu:    sync.Mutex{},
-		lines: nil,
-		dirty: atomic.Bool{},
+		mu:      sync.Mutex{},
+		lines:   nil,
+		printed: 0,
+		dirty:   atomic.Bool{},
 	}
 }
 
@@ -195,6 +197,7 @@ func (r *outputRing) push(raw string, ref runRef, notify chan<- runRef) {
 	}
 
 	r.mu.Lock()
+	r.printed++
 	if len(r.lines) < MaxTrailingOutputLines {
 		r.lines = append(r.lines, line)
 	} else {
@@ -212,12 +215,13 @@ func (r *outputRing) push(raw string, ref runRef, notify chan<- runRef) {
 	}
 }
 
-func (r *outputRing) takeSnapshot() []string {
+// takeSnapshot returns the latest lines and how many were printed in all.
+func (r *outputRing) takeSnapshot() ([]string, int) {
 	// Clear dirty before reading so a push racing with this read re-notifies.
 	r.dirty.Store(false)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.lines)
+	return slices.Clone(r.lines), r.printed
 }
 
 func sanitizeOutputLine(s string) string {
@@ -335,10 +339,11 @@ func (l *Loop) Run(ctx context.Context) error {
 			runners = append(runners, chosen)
 			runs = append(runs, Run{
 				startedAt: time.Time{}, finishedAt: time.Time{},
-				prompt: file,
-				model:  chosen.Model(),
-				output: nil,
-				err:    nil,
+				prompt:  file,
+				model:   chosen.Model(),
+				output:  nil,
+				printed: 0,
+				err:     nil,
 			})
 		}
 		nextID++
@@ -394,12 +399,14 @@ func (l *Loop) Run(ctx context.Context) error {
 
 	// finish records one run. The task gives up its slot with its last run.
 	finish := func(comp completion) {
+		ring := rings[comp.ref]
 		delete(rings, comp.ref)
 		entry, ok := tasks[comp.ref.taskID]
 		if !ok {
 			return
 		}
 		run := &entry.runs[comp.ref.index]
+		_, run.printed = ring.takeSnapshot()
 		run.finishedAt = comp.finishedAt
 		run.output = nil
 		run.err = comp.err
@@ -446,7 +453,8 @@ func (l *Loop) Run(ctx context.Context) error {
 			if !ok {
 				continue
 			}
-			entry.runs[ref.index].output = ring.takeSnapshot()
+			run := &entry.runs[ref.index]
+			run.output, run.printed = ring.takeSnapshot()
 			l.emit(TaskUpdatedEvent{Task: entry.snapshot()})
 
 		case comp := <-doneCh:

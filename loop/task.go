@@ -76,10 +76,11 @@ func (s span) finished() bool { return !s.finishedAt.IsZero() }
 type Run struct {
 	span
 
-	prompt prompt.File
-	model  string
-	output []string
-	err    error
+	prompt  prompt.File
+	model   string
+	output  []string
+	printed int
+	err     error
 }
 
 // Prompt returns the prompt file this run sends to its model.
@@ -105,6 +106,10 @@ func (r Run) Status() Status {
 // Output returns a copy of the ephemeral trailing output lines while running (up
 // to MaxTrailingOutputLines). It is empty once the run finishes.
 func (r Run) Output() []string { return slices.Clone(r.output) }
+
+// Printed returns how many lines the run has printed so far, including the ones
+// Output no longer holds.
+func (r Run) Printed() int { return r.printed }
 
 // Err returns the execution error for a failed run, or nil otherwise.
 func (r Run) Err() error { return r.err }
