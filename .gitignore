@@ -4,5 +4,6 @@
 !.env.example
 prompts/*
 !prompts/*.example.md
+PR-REVIEW-*
 .DS_Store
 coverage.out
