@@ -25,6 +25,14 @@ const (
 
 type tickMsg struct{}
 
+// screen is what fills the terminal.
+type screen int
+
+const (
+	dashboardScreen screen = iota
+	pickerScreen
+)
+
 type modelConfig struct {
 	loadPRs      func() tea.Cmd
 	enqueuePRs   func(prs []trigger.PullRequest) tea.Cmd
@@ -44,6 +52,7 @@ type model struct {
 	notes       []note
 	lastPollAt  time.Time
 	lastPollErr error
+	screen      screen
 	picker      prPicker
 	startedAt   time.Time
 	now         time.Time
@@ -60,6 +69,7 @@ func newModel(cfg modelConfig) model {
 		notes:       nil,
 		lastPollAt:  time.Time{},
 		lastPollErr: nil,
+		screen:      dashboardScreen,
 		picker:      newPRPicker(),
 		startedAt:   now,
 		now:         now,
@@ -81,7 +91,7 @@ func (m model) tick() tea.Cmd {
 }
 
 func (m model) isLively() bool {
-	if m.now.Sub(m.startedAt) < revealTime || (m.picker.open && m.picker.loading) {
+	if m.now.Sub(m.startedAt) < revealTime || (m.screen == pickerScreen && m.picker.loading) {
 		return true
 	}
 	for _, t := range m.tasks {
@@ -159,7 +169,7 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
-	if m.picker.open {
+	if m.screen == pickerScreen {
 		return m.handlePickerKey(key)
 	}
 
@@ -176,6 +186,7 @@ func (m model) openPicker() (tea.Model, tea.Cmd) {
 	if m.loadPRs == nil {
 		return m, nil
 	}
+	m.screen = pickerScreen
 	m.picker.startLoading()
 	return m, m.loadPRs()
 }
@@ -183,7 +194,8 @@ func (m model) openPicker() (tea.Model, tea.Cmd) {
 func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
-		m.picker.close()
+		m.picker.reset()
+		m.screen = dashboardScreen
 		return m, nil
 	case "up", "k":
 		m.picker.move(-1)
@@ -207,7 +219,8 @@ func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		chosen := m.picker.chosenPRs()
-		m.picker.close()
+		m.picker.reset()
+		m.screen = dashboardScreen
 		if len(chosen) == 0 || m.enqueuePRs == nil {
 			return m, nil
 		}

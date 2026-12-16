@@ -22,7 +22,6 @@ type prsLoadedMsg struct {
 }
 
 type prPicker struct {
-	open     bool
 	loading  bool
 	prs      []trigger.Summary
 	err      error
@@ -33,7 +32,6 @@ type prPicker struct {
 
 func newPRPicker() prPicker {
 	return prPicker{
-		open:     false,
 		loading:  false,
 		prs:      nil,
 		err:      nil,
@@ -44,7 +42,6 @@ func newPRPicker() prPicker {
 }
 
 func (p *prPicker) startLoading() {
-	p.open = true
 	p.loading = true
 	p.err = nil
 	p.cursor = 0
@@ -72,8 +69,8 @@ func (p *prPicker) finishLoading(prs []trigger.Summary, err error) {
 	}
 }
 
-func (p *prPicker) close() {
-	p.open = false
+// reset clears the picker for the next time it opens.
+func (p *prPicker) reset() {
 	p.loading = false
 	p.err = nil
 	clear(p.selected)

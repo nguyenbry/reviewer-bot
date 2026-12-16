@@ -512,8 +512,8 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 	if cmd := update(tea.KeyPressMsg{Code: 'p', Text: "p"}); cmd == nil {
 		t.Fatal("expected loadPRs cmd on 'p'")
 	}
-	if !r.m.picker.open || !r.m.picker.loading {
-		t.Fatalf("expected open+loading picker, got open=%v loading=%v", r.m.picker.open, r.m.picker.loading)
+	if r.m.screen != pickerScreen || !r.m.picker.loading {
+		t.Fatalf("expected the picker on screen and loading, got screen=%v loading=%v", r.m.screen, r.m.picker.loading)
 	}
 
 	update(prsLoadedMsg{prs: summaries, err: nil})
@@ -533,7 +533,7 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 
 	// Hit enter to enqueue the 2 selected PRs and close the picker.
 	cmd := update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if r.m.picker.open {
+	if r.m.screen != dashboardScreen {
 		t.Fatal("expected picker to close after enter")
 	}
 	if cmd == nil {

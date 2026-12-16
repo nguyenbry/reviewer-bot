@@ -97,10 +97,11 @@ func (m model) View() tea.View {
 	l, g := m.layout(), m.groups()
 
 	lines := append([]string{""}, m.header(l, g)...)
-	if m.picker.open {
+	switch m.screen {
+	case pickerScreen:
 		lines = append(lines, m.pickerPanel(l)...)
 		lines = append(lines, m.pickerFooter(l.width))
-	} else {
+	case dashboardScreen:
 		if m.lastPollErr != nil {
 			lines = append(lines, m.pollErrorBanner(l.width))
 		}
