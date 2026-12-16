@@ -197,6 +197,7 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 		maxConcur:    s.cfg.maxConcurrency,
 		taskTimeout:  s.cfg.taskTimeout,
 		pollInterval: s.cfg.pollInterval,
+		palette:      s.cfg.palette,
 		clock:        time.Now,
 	})
 

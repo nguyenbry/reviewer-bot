@@ -17,6 +17,7 @@ go run . --demo
 - **Startup preflight & auto re-proportionalization** — concurrently checks which configured CLIs are available on `PATH` (crashing if zero are available, re-proportionalizing weights via GCD for the remaining CLIs) and verifies `gh` authentication + repository access before opening the TUI.
 - **Bounded concurrency, dedup & timeout kills** — in-memory FIFO queue with active idempotency deduplication, Unix process-group (`setpgid`) `SIGKILL` cleanup on timeout or quit, 5-line ephemeral trailing progress tail per running task, and 4 KiB bounded stderr capture.
 - **Optional second prompt** — set `CLAUDE_PROMPT_FILE_2` to review every pull request with two prompts at once, each on its own randomly picked model.
+- **Night sky and color themes (`z`, `t`)** — every running review is a lantern that bursts into a firework when it succeeds, in six color themes.
 - **Interactive PR picker (`p`)** — fetches the latest 20 open PRs so you can multi-select and manually queue reviews at any time.
 
 ## Supported CLIs
@@ -81,6 +82,9 @@ Both runs work on the same pull request at the same time, so have each prompt as
    # AGY_WEIGHT=2
    # CLAUDE_WEIGHT=1
    # CODEX_WEIGHT=1
+
+   # Optional color theme (defaults to aurora).
+   # THEME=ember
    ```
 
 3. **Customize `prompts/claude.md`** with your review instructions. Keep `{{repo}}` where the repository name belongs. To signal an unrecoverable review failure on a zero exit code, instruct the model to begin its final response with `ERROR: <reason>`.
@@ -100,8 +104,23 @@ Both runs work on the same pull request at the same time, so have each prompt as
 - **Reviews** lists running tasks first, then queued ones, then finished ones with the latest on top. Finished tasks fold into one row, and failed runs keep their error. The bar shows how much of `TASK_TIMEOUT_SECONDS` is used.
 - **Activity** is a short feed of what just happened.
 - **Models** shows each model's share of the picks, its results, and its average time. It appears when the terminal is at least 124 columns wide.
+- Each running CLI has a **pulse** on the right: how much it printed over the last 27 seconds. When it prints nothing for that long, the pulse turns into `quiet 45s`, so a stuck CLI is easy to spot.
 - Borders glow green or red for two seconds when a review finishes.
-- Pull request numbers are links in terminals that support them.
+- Pull request numbers are links in terminals that support them, and terminals with their own progress bar show how much of the timeout the oldest review has used.
+
+### The sky
+
+![The sky screen, with a lantern for each running review](docs/sky.png)
+
+Press `z` to fill the terminal with a night sky and a clock, for a second monitor. The same sky fills any room the dashboard has left.
+
+- Every running CLI is a lantern in its model's color, with its pull request number below. It brightens when the CLI prints something.
+- When a run succeeds, its lantern bursts into a firework and leaves a star behind. When a run fails, it burns out and falls.
+- The moon shows tonight's real phase.
+
+### Themes
+
+Press `t` to switch between `aurora`, `ember`, `ocean`, `forest`, `sakura` and `moonlight`. Set `THEME` in `.env` to start with one. Status and model colors stay the same in every theme.
 
 The colors are made for a dark terminal with 24-bit color.
 
@@ -109,6 +128,8 @@ The colors are made for a dark terminal with 24-bit color.
 
 ### Dashboard
 - `p` — open the interactive **Pick Pull Requests** view (latest 20 open PRs)
+- `z` — show the sky; press it again (or `esc`) to come back
+- `t` — switch to the next theme, here or on the sky screen
 - `q` / `ctrl+c` — quit and kill any running task process groups
 
 ### PR Picker

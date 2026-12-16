@@ -33,6 +33,7 @@ type appConfig struct {
 	agyWeight      int
 	claudeWeight   int
 	codexWeight    int
+	palette        palette
 }
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
@@ -106,6 +107,11 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		errs = append(errs, errAllModelsDisabled)
 	}
 
+	theme, err := paletteNamed(strings.TrimSpace(getenv("THEME")))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("THEME: %w", err))
+	}
+
 	if err := errors.Join(errs...); err != nil {
 		return appConfig{}, err
 	}
@@ -120,6 +126,7 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		agyWeight:      agyWeight,
 		claudeWeight:   claudeWeight,
 		codexWeight:    codexWeight,
+		palette:        theme,
 	}, nil
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -12,15 +13,19 @@ import (
 
 const (
 	// liveFrame is the redraw interval while something is moving on purpose:
-	// a running review, a fading glow, or the opening reveal. idleFrame is
-	// enough for the background wave and the countdown.
+	// a running review, a firework, or a screen drawing itself in. idleFrame is
+	// enough for the background sky and the countdown.
 	liveFrame = 80 * time.Millisecond
 	idleFrame = 200 * time.Millisecond
 
 	// glowTime is how long a finished run or task stays lit.
 	glowTime = 2 * time.Second
-	// revealTime is how long the header takes to light up at startup.
-	revealTime = 900 * time.Millisecond
+	// revealTime is how long the logo takes to appear at startup, and
+	// drawInTime how long a screen takes to draw its frames.
+	revealTime = 1100 * time.Millisecond
+	drawInTime = 600 * time.Millisecond
+	// themeFade is how long one theme takes to turn into the next.
+	themeFade = 900 * time.Millisecond
 )
 
 type tickMsg struct{}
@@ -31,6 +36,7 @@ type screen int
 const (
 	dashboardScreen screen = iota
 	pickerScreen
+	skyScreen
 )
 
 type modelConfig struct {
@@ -41,6 +47,7 @@ type modelConfig struct {
 	maxConcur    int
 	taskTimeout  time.Duration
 	pollInterval time.Duration
+	palette      palette
 	clock        func() time.Time
 }
 
@@ -49,11 +56,16 @@ type model struct {
 
 	tasks       []loop.Task
 	taskIndex   map[uint64]int
+	beats       map[runRef][]beat
 	notes       []note
 	lastPollAt  time.Time
 	lastPollErr error
 	screen      screen
+	screenAt    time.Time // when it came up
 	picker      prPicker
+	lastPalette palette // the one palette is fading in from
+	paletteAt   time.Time
+	night       rgb
 	startedAt   time.Time
 	now         time.Time
 	width       int
@@ -66,11 +78,16 @@ func newModel(cfg modelConfig) model {
 		modelConfig: cfg,
 		tasks:       nil,
 		taskIndex:   make(map[uint64]int),
+		beats:       make(map[runRef][]beat),
 		notes:       nil,
 		lastPollAt:  time.Time{},
 		lastPollErr: nil,
 		screen:      dashboardScreen,
+		screenAt:    now,
 		picker:      newPRPicker(),
+		lastPalette: cfg.palette,
+		paletteAt:   time.Time{},
+		night:       ink,
 		startedAt:   now,
 		now:         now,
 		width:       0,
@@ -78,7 +95,7 @@ func newModel(cfg modelConfig) model {
 	}
 }
 
-func (m model) Init() tea.Cmd { return m.tick() }
+func (m model) Init() tea.Cmd { return tea.Batch(m.tick(), tea.RequestBackgroundColor) }
 
 // tick schedules the next redraw. Every animation is drawn from the clock, so
 // the interval sets only how smooth it looks, never how fast it moves.
@@ -91,24 +108,45 @@ func (m model) tick() tea.Cmd {
 }
 
 func (m model) isLively() bool {
-	if m.now.Sub(m.startedAt) < revealTime || (m.screen == pickerScreen && m.picker.loading) {
+	if m.progress(m.startedAt, revealTime) < 1 || m.progress(m.screenAt, drawInTime) < 1 ||
+		m.progress(m.paletteAt, themeFade) < 1 || (m.screen == pickerScreen && m.picker.loading) {
 		return true
 	}
 	for _, t := range m.tasks {
-		if t.Status() == loop.StatusRunning || m.glow(t.FinishedAt()) > 0 {
+		// Lanterns drift slowly enough for idle frames.
+		if t.Status() == loop.StatusRunning && m.screen != skyScreen {
+			return true
+		}
+		if slices.ContainsFunc(t.Runs(), func(r loop.Run) bool { return m.glow(r.FinishedAt()) > 0 }) {
 			return true
 		}
 	}
-	return false
+	// Every screen has the sky in it when nothing is running.
+	_, _, falling := shootingStar(m.seconds())
+	return falling
+}
+
+// progress goes from 0 to 1 over the time after at, and stays 1. It is 1 for a
+// zero time.
+func (m model) progress(at time.Time, over time.Duration) float64 {
+	age := m.now.Sub(at)
+	if at.IsZero() || age < 0 || age >= over {
+		return 1
+	}
+	return float64(age) / float64(over)
 }
 
 // glow fades from 1 to 0 over the glowTime after at. It is 0 for a zero time.
-func (m model) glow(at time.Time) float64 {
-	age := m.now.Sub(at)
-	if at.IsZero() || age < 0 || age >= glowTime {
-		return 0
+func (m model) glow(at time.Time) float64 { return 1 - m.progress(at, glowTime) }
+
+// colors returns what to draw this frame with. A new theme fades in.
+func (m model) colors() colors {
+	c := colors{ring: m.palette.ring, night: m.night}
+	in := m.progress(m.paletteAt, themeFade)
+	for i := range c.ring {
+		c.ring[i] = m.lastPalette.ring[i].mix(c.ring[i], in)
 	}
-	return 1 - float64(age)/float64(glowTime)
+	return c
 }
 
 // seconds is the clock every animation runs on.
@@ -120,6 +158,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		return m, nil
+
+	case tea.BackgroundColorMsg:
+		// The theme is made for dark terminals, so a light one keeps ink.
+		if msg.Color != nil && msg.IsDark() {
+			m.night = rgbOf(msg.Color)
+		}
 		return m, nil
 
 	case tickMsg:
@@ -169,8 +214,12 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
-	if m.screen == pickerScreen {
+	switch m.screen {
+	case pickerScreen:
 		return m.handlePickerKey(key)
+	case skyScreen:
+		return m.handleSkyKey(key)
+	case dashboardScreen:
 	}
 
 	switch key {
@@ -178,15 +227,50 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "p":
 		return m.openPicker()
+	case "t":
+		m.nextPalette()
+	case "z":
+		m.show(skyScreen)
 	}
 	return m, nil
+}
+
+func (m model) handleSkyKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "q":
+		return m, tea.Quit
+	case "t":
+		m.nextPalette()
+	case "z", "esc":
+		m.show(dashboardScreen)
+	}
+	return m, nil
+}
+
+func (m *model) show(s screen) {
+	m.screen = s
+	m.screenAt = m.now
+}
+
+func (m *model) nextPalette() {
+	m.lastPalette = palette{name: m.palette.name, ring: m.colors().ring}
+	m.palette = m.palette.next()
+	m.paletteAt = m.now
+	// Going through the themes leaves one note, not one for each.
+	const mark = "◐"
+	if last := len(m.notes) - 1; last >= 0 && m.notes[last].mark == mark {
+		m.notes = m.notes[:last]
+	}
+	m.note(mark, m.palette.ring[0], tint(slate200, m.palette.name)+tint(slate500, "  set THEME="+m.palette.name+" to keep it"))
 }
 
 func (m model) openPicker() (tea.Model, tea.Cmd) {
 	if m.loadPRs == nil {
 		return m, nil
 	}
-	m.screen = pickerScreen
+	if m.screen != pickerScreen {
+		m.show(pickerScreen)
+	}
 	m.picker.startLoading()
 	return m, m.loadPRs()
 }
@@ -195,7 +279,7 @@ func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
 		m.picker.reset()
-		m.screen = dashboardScreen
+		m.show(dashboardScreen)
 		return m, nil
 	case "up", "k":
 		m.picker.move(-1)
@@ -220,7 +304,7 @@ func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 		}
 		chosen := m.picker.chosenPRs()
 		m.picker.reset()
-		m.screen = dashboardScreen
+		m.show(dashboardScreen)
 		if len(chosen) == 0 || m.enqueuePRs == nil {
 			return m, nil
 		}
@@ -238,6 +322,7 @@ func (m *model) recordTask(t loop.Task) {
 		m.taskIndex[t.ID()] = len(m.tasks)
 		m.tasks = append(m.tasks, t)
 	}
+	m.recordBeats(before, t)
 	m.noteChanges(before, t)
 }
 

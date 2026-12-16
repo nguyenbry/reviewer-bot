@@ -165,7 +165,7 @@ func (m model) pickerPanel(l layout) []string {
 	picker := m.picker
 	picker.syncScroll(rows)
 	width := l.width - panelFrameCols
-	body := m.overWave(m.pickerLines(picker, rows, width), rows, width)
+	body := m.underScene(m.pickerLines(picker, rows, width), rows, width)
 	return m.panel("Pick Pull Requests", tint(slate500, hint), body, l.width, rows, borderLook{energy: 1, pulse: 0, pulseColor: emerald})
 }
 
@@ -221,7 +221,7 @@ func (m model) pickerSkeleton(rows, width int) []string {
 		fade := float64(y) / float64(min(rows, pickerPRLimit))
 		lines = append(lines, paint(fit(row, width), func(x int) rgb {
 			lit := bump(float64(x)+float64(y)*slant, sweep, reach)
-			return slate800.mix(slate600, lit).mix(ink, fade)
+			return slate800.mix(slate600, lit).mix(m.night, fade)
 		}))
 	}
 	return lines
@@ -239,7 +239,7 @@ func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, refWi
 		refColor, titleColor = emerald, slate200
 	}
 	if focused {
-		bar = tint(aurora.at(m.seconds()*barDrift), "▌")
+		bar = tint(m.colors().at(m.seconds()*barDrift), "▌")
 		refColor, titleColor = refColor.mix(white, lift*2), white
 	}
 

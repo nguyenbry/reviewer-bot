@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -134,9 +136,13 @@ func newRig(t *testing.T, width, height int) *rig {
 		maxConcur:    3,
 		taskTimeout:  30 * time.Second,
 		pollInterval: 30 * time.Second,
+		palette:      palettes[0],
 		clock:        func() time.Time { return time.Now().Add(*ahead) },
 	})}
 	r.send(tea.WindowSizeMsg{Width: width, Height: height})
+	// Start after the opening animation.
+	r.m.startedAt = r.m.startedAt.Add(-revealTime)
+	r.m.screenAt = r.m.startedAt
 	return r
 }
 
@@ -149,6 +155,12 @@ func (r *rig) send(msg tea.Msg) tea.Cmd {
 	}
 	r.m = next
 	return cmd
+}
+
+// press types a letter key.
+func (r *rig) press(key string) tea.Cmd {
+	r.t.Helper()
+	return r.send(tea.KeyPressMsg{Code: []rune(key)[0], Text: key})
 }
 
 func (r *rig) skip(d time.Duration) {
@@ -257,6 +269,7 @@ func TestRunningTaskNestsItsRuns(t *testing.T) {
 		runs := tasks[0].Runs()
 		return runs[0].Status() == loop.StatusError && len(runs[1].Output()) == 2
 	})
+	r.skip(glowTime) // the error settles out of static
 
 	rows := r.panel("Reviews")
 	wantRow(t, rows, 0, "", "#101  Retry the sync")
@@ -298,10 +311,11 @@ func TestTasksAreGroupedByStatus(t *testing.T) {
 	}, func(tasks []loop.Task) bool {
 		return len(tasks) == 4 && tasks[2].Status() == loop.StatusRunning && len(tasks[2].Runs()[0].Output()) == 1
 	})
+	r.skip(glowTime)
 
 	var rows []string
 	for _, row := range r.panel("Reviews") {
-		if strings.Contains(row, "#") || strings.Contains(row, "boom") {
+		if slices.ContainsFunc([]string{"First", "Second", "Third", "Fourth", "boom"}, func(s string) bool { return strings.Contains(row, s) }) {
 			rows = append(rows, row)
 		}
 	}
@@ -361,17 +375,24 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 		summaries = append(summaries, trigger.NewSummary(pr, long, "someone-with-a-long-name", true, time.Now()))
 	}
 	states := map[string]func(r *rig){
-		"empty":   func(*rig) {},
-		"tasks":   func(r *rig) { r.m.tasks, r.m.notes = tasks.m.tasks, tasks.m.notes },
-		"outage":  func(r *rig) { r.send(loop.PollFailedEvent{Err: errSamplePoll}) },
-		"loading": func(r *rig) { r.send(tea.KeyPressMsg{Code: 'p', Text: "p"}) },
+		"empty":  func(*rig) {},
+		"tasks":  func(r *rig) { r.m.tasks, r.m.notes = tasks.m.tasks, tasks.m.notes },
+		"outage": func(r *rig) { r.send(loop.PollFailedEvent{Err: errSamplePoll}) },
+		"sky":    func(r *rig) { r.press("z") },
+		"sky with tasks in an outage": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.send(loop.PollFailedEvent{Err: errLongFailure})
+			r.press("z")
+		},
+		"opening": func(r *rig) { r.m.startedAt, r.m.screenAt = r.m.now, r.m.now },
+		"loading": func(r *rig) { r.press("p") },
 		"picker": func(r *rig) {
-			r.send(tea.KeyPressMsg{Code: 'p', Text: "p"})
+			r.press("p")
 			r.send(prsLoadedMsg{prs: summaries, err: nil})
 		},
 		"picker in an outage": func(r *rig) {
 			r.send(loop.PollFailedEvent{Err: errSamplePoll})
-			r.send(tea.KeyPressMsg{Code: 'p', Text: "p"})
+			r.press("p")
 			r.send(prsLoadedMsg{prs: nil, err: errSamplePoll})
 		},
 	}
@@ -451,12 +472,190 @@ func TestGitHubChecksCountDownAndReportOutages(t *testing.T) {
 func TestQuitKey(t *testing.T) {
 	t.Parallel()
 
-	cmd := newRig(t, 100, 30).send(tea.KeyPressMsg{Code: 'q', Text: "q"})
-	if cmd == nil {
-		t.Fatal("expected quit cmd on 'q'")
+	for _, s := range []screen{dashboardScreen, skyScreen} {
+		r := newRig(t, 100, 30)
+		r.m.show(s)
+		cmd := r.press("q")
+		if cmd == nil {
+			t.Fatalf("expected quit cmd on 'q' on screen %v", s)
+		}
+		if _, isQuit := cmd().(tea.QuitMsg); !isQuit {
+			t.Fatalf("expected tea.QuitMsg, got %T", cmd())
+		}
 	}
-	if _, isQuit := cmd().(tea.QuitMsg); !isQuit {
-		t.Fatalf("expected tea.QuitMsg, got %T", cmd())
+}
+
+func TestSkyShowsEachRunAsALanternThenAStar(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 130, 44)
+	release := make(chan struct{})
+	r.press("z")
+	prs := testPRs(t, "Working")
+	r.play(prs, 1, []loop.Runner{
+		staticErrRunner{model: "gemini-4-neon-xhigh", err: nil},
+		streamingRunner{model: "gpt-6.3-astra", lines: []string{"busy"}, release: release},
+	}, func(tasks []loop.Task) bool {
+		runs := tasks[0].Runs()
+		return runs[0].Status() == loop.StatusSuccess && len(runs[1].Output()) == 1
+	})
+	r.skip(5 * time.Second)
+
+	screen := strings.Join(r.lines(), "\n")
+	if got := strings.Count(screen, "#101"); got != 1 {
+		t.Errorf("%d lanterns for #101, want 1 for the run still going:\n%s", got, screen)
+	}
+	if !strings.Contains(screen, "1 running") || !strings.Contains(screen, "z  back") {
+		t.Errorf("want the status and keys on the sky screen:\n%s", screen)
+	}
+
+	// The finished run left a star in its model's color.
+	c := r.m.scene(130, 40, area{})
+	stars := 0
+	for _, g := range c.glyphs {
+		if g.char == '✦' && g.color.r > g.color.g && g.color.b > g.color.r { // purple
+			stars++
+		}
+	}
+	before := newRig(t, 130, 44)
+	before.m.startedAt = r.m.startedAt
+	before.m.now = r.m.now
+	for _, g := range before.m.scene(130, 40, area{}).glyphs {
+		if g.char == '✦' && g.color.r > g.color.g && g.color.b > g.color.r {
+			stars--
+		}
+	}
+	if stars != 1 {
+		t.Errorf("%d more purple stars than an empty sky, want 1", stars)
+	}
+
+	r.press("z")
+	if r.m.screen != dashboardScreen {
+		t.Error("z did not go back to the dashboard")
+	}
+}
+
+func TestThemeKeyGoesThroughEveryTheme(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 130, 44)
+	seen := map[ring]bool{r.m.colors().ring: true}
+	for range len(palettes) - 1 {
+		before := r.m.colors().ring
+		r.press("t")
+		if r.m.colors().ring != before {
+			t.Fatalf("%s cut in instead of fading in", r.m.palette.name)
+		}
+		r.skip(themeFade)
+		if got := r.m.colors().ring; got != r.m.palette.ring {
+			t.Fatalf("colors = %v after the fade, want %s", got, r.m.palette.name)
+		}
+		seen[r.m.colors().ring] = true
+	}
+	if len(seen) != len(palettes) {
+		t.Errorf("saw %d themes, want %d", len(seen), len(palettes))
+	}
+	if feed := strings.Join(r.panel("Activity"), "\n"); !strings.Contains(feed, "set THEME=moonlight to keep it") || strings.Count(feed, "THEME") != 1 {
+		t.Errorf("want only how to keep the latest theme in the feed:\n%s", feed)
+	}
+	r.press("t")
+	if r.m.palette != palettes[0] {
+		t.Errorf("palette after the last = %s, want %s", r.m.palette.name, palettes[0].name)
+	}
+}
+
+func TestFadesUseTheTerminalBackground(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 100, 30)
+	r.send(tea.BackgroundColorMsg{Color: color.RGBA{R: 10, G: 12, B: 20, A: 255}})
+	want := rgb{r: 10, g: 12, b: 20}
+	if got := r.m.colors().night; got != want {
+		t.Errorf("night = %v, want %v", got, want)
+	}
+	r.send(tea.BackgroundColorMsg{Color: color.White})
+	if got := r.m.colors().night; got != want {
+		t.Errorf("night = %v on a light terminal, want it left alone", got)
+	}
+}
+
+func TestPulseShowsOutputThenHowLongItHasBeenQuiet(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 40)
+	r.play(testPRs(t, "Busy"), 1, []loop.Runner{
+		streamingRunner{model: "gpt-6.3-astra", lines: []string{"one", "two", "three", "four", "five"}, release: nil},
+	}, func(tasks []loop.Task) bool {
+		return tasks[0].Runs()[0].Printed() == 5 && tasks[0].Runs()[1].Printed() == 5
+	})
+	pulse := func() string { return ansi.Strip(r.m.pulseLine(r.m.tasks[0], 0)) }
+
+	if got := pulse(); ansi.StringWidth(got) != pulseWidth || strings.Trim(got, "▁") == "" {
+		t.Errorf("pulse = %q right after output, want bars %d wide", got, pulseWidth)
+	}
+	r.skip(quietAfter / 2)
+	if got := pulse(); strings.HasSuffix(strings.TrimRight(got, "▁"), "quiet") || strings.Trim(got, "▁") == "" || !strings.HasSuffix(got, "▁▁▁") {
+		t.Errorf("pulse = %q half way, want the bars moved left", got)
+	}
+	r.skip(quietAfter)
+	if got := pulse(); ansi.StringWidth(got) != pulseWidth || !strings.HasSuffix(got, "quiet 40s") {
+		t.Errorf("pulse = %q, want how long it has been quiet", got)
+	}
+}
+
+func TestTerminalProgressBar(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 40)
+	if bar := r.m.View().ProgressBar; bar != nil {
+		t.Errorf("progress bar = %+v with nothing running", bar)
+	}
+	r.play(testPRs(t, "Busy"), 1, []loop.Runner{
+		streamingRunner{model: "gpt-6.3-astra", lines: nil, release: nil},
+	}, func(tasks []loop.Task) bool { return tasks[0].Status() == loop.StatusRunning })
+	r.skip(15 * time.Second) // half of the timeout
+	if bar := r.m.View().ProgressBar; bar == nil || bar.State != tea.ProgressBarDefault || bar.Value != 50 {
+		t.Errorf("progress bar = %+v, want half", bar)
+	}
+	r.send(loop.PollFailedEvent{Err: errSamplePoll})
+	if bar := r.m.View().ProgressBar; bar == nil || bar.State != tea.ProgressBarError {
+		t.Errorf("progress bar = %+v in an outage, want an error", bar)
+	}
+}
+
+func TestDecodeKeepsTheWidth(t *testing.T) {
+	t.Parallel()
+
+	for _, s := range []string{"", "Retry the upload", "日本語 and 🚀 in it", wordmark[0]} {
+		for progress := 0.0; progress < 1; progress += 0.09 {
+			if got, want := ansi.StringWidth(decode(s, progress, progress)), ansi.StringWidth(s); got != want {
+				t.Errorf("decode(%q, %.2f) is %d wide, want %d", s, progress, got, want)
+			}
+		}
+		if got := decode(s, 1, 3); got != s {
+			t.Errorf("decode(%q, 1) = %q", s, got)
+		}
+	}
+}
+
+func TestMoonPhase(t *testing.T) {
+	t.Parallel()
+
+	// Eclipses happen only at a new or a full moon.
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		want float64
+	}{
+		{"solar eclipse", time.Date(2026, time.August, 12, 17, 46, 0, 0, time.UTC), 0},
+		{"solar eclipse", time.Date(2024, time.April, 8, 18, 18, 0, 0, time.UTC), 0},
+		{"lunar eclipse", time.Date(2025, time.March, 14, 6, 59, 0, 0, time.UTC), 0.5},
+		{"lunar eclipse", time.Date(2026, time.March, 3, 11, 34, 0, 0, time.UTC), 0.5},
+	} {
+		off := math.Abs(moonPhase(tc.at) - tc.want)
+		if off = min(off, 1-off); off > 0.03 {
+			t.Errorf("%s on %s: phase %.3f, want about %.1f", tc.name, tc.at.Format(time.DateOnly), moonPhase(tc.at), tc.want)
+		}
 	}
 }
 
@@ -513,10 +712,11 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 		t.Fatal("expected loadPRs cmd on 'p'")
 	}
 	if r.m.screen != pickerScreen || !r.m.picker.loading {
-		t.Fatalf("expected the picker on screen and loading, got screen=%v loading=%v", r.m.screen, r.m.picker.loading)
+		t.Fatalf("expected a loading picker, got screen=%v loading=%v", r.m.screen, r.m.picker.loading)
 	}
 
 	update(prsLoadedMsg{prs: summaries, err: nil})
+	r.skip(drawInTime)
 
 	// Select #103 (space), move down twice to #101, select #101 (space).
 	update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})

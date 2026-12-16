@@ -3,11 +3,13 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -41,9 +43,10 @@ const (
 	timeoutBarWidth = 18
 	timeoutBarMin   = 72
 	promptGap       = 2
+	sparkleGap      = 4 // two spaces on each side
 
-	waveMinRows = 4
-	waveMaxRows = 9
+	// sceneMinRoom is the room the sky needs to show under running tasks.
+	sceneMinRoom = 7
 )
 
 // spinnerFrames advance by the clock, spinnerRate frames a second.
@@ -53,6 +56,8 @@ var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦",
 
 // layout is how the terminal's space is divided for one frame.
 type layout struct {
+	terminal  int // the full width
+	height    int
 	margin    int
 	width     int
 	logo      bool
@@ -84,6 +89,8 @@ func (m model) layout() layout {
 		room -= lower + panelFrameRows
 	}
 	return layout{
+		terminal:  width,
+		height:    height,
 		margin:    (width - content) / 2,
 		width:     content,
 		logo:      content >= logoMinWidth && height >= logoMinHeight,
@@ -96,31 +103,53 @@ func (m model) layout() layout {
 func (m model) View() tea.View {
 	l, g := m.layout(), m.groups()
 
-	lines := append([]string{""}, m.header(l, g)...)
+	var lines []string
 	switch m.screen {
+	case skyScreen:
+		lines = m.skyScreen(g)
 	case pickerScreen:
-		lines = append(lines, m.pickerPanel(l)...)
-		lines = append(lines, m.pickerFooter(l.width))
+		lines = append(m.header(l, g), m.pickerPanel(l)...)
+		lines = inset(append(lines, m.pickerFooter(l.width)), l.margin)
 	case dashboardScreen:
+		lines = m.header(l, g)
 		if m.lastPollErr != nil {
 			lines = append(lines, m.pollErrorBanner(l.width))
 		}
 		lines = append(lines, m.tasksPanel(l, g)...)
 		lines = append(lines, m.lowerPanels(l)...)
-		lines = append(lines, m.footer(l.width, g))
+		lines = inset(append(lines, m.footer(l.width, g)), l.margin)
 	}
 
-	margin := strings.Repeat(" ", l.margin)
-	for i, line := range lines {
-		lines[i] = margin + line
-	}
 	v := tea.NewView(strings.Join(lines, "\n"))
 	v.AltScreen = true
 	v.WindowTitle = "reviewer-bot"
 	if n := len(g.running); n > 0 {
 		v.WindowTitle = fmt.Sprintf("● %d running · reviewer-bot", n)
 	}
+	v.ProgressBar = m.progressBar(g)
 	return v
+}
+
+// inset puts lines below a blank row and margin columns from the left.
+func inset(lines []string, margin int) []string {
+	for i, line := range lines {
+		lines[i] = blank(margin) + line
+	}
+	return append([]string{""}, lines...)
+}
+
+// progressBar is the bar some terminals draw in their own frame: how much of
+// its timeout the oldest running task has used, or red while GitHub is down.
+func (m model) progressBar(g taskGroups) *tea.ProgressBar {
+	const full = 100
+	switch {
+	case m.lastPollErr != nil:
+		return tea.NewProgressBar(tea.ProgressBarError, full)
+	case len(g.running) > 0:
+		return tea.NewProgressBar(tea.ProgressBarDefault, int(m.timeoutUsed(g.running[0])*full))
+	default:
+		return nil
+	}
 }
 
 func (m model) header(l layout, g taskGroups) []string {
@@ -140,24 +169,32 @@ func (m model) header(l layout, g taskGroups) []string {
 	rows := make([]string, 0, headerRows)
 	room := l.width - visibleWidth(wordmark[0]) - gap
 	for y, right := range []string{chips, m.headerInfo(g, room, true)} {
-		rows = append(rows, spread(paint(wordmark[y], func(i int) rgb { return m.logoColor(i, y) }), right, l.width))
+		logo := decode(wordmark[y], m.progress(m.startedAt, revealTime), m.seconds())
+		rows = append(rows, spread(paint(logo, func(i int) rgb { return m.logoColor(i, y) }), right, l.width))
 	}
 	return append(rows, m.hairline(l.width, g))
 }
 
-// logoColor drifts the ring across the logo, which lights up left to right at
-// startup.
+// logoColor drifts the ring across the logo, with a glint passing over it now
+// and then. At startup a white edge leads the letters in.
 func (m model) logoColor(x, y int) rgb {
 	const (
-		stretch  = 62.0
-		slant    = 3
-		drift    = 0.06
-		litWidth = 60.0
-		edge     = 8.0
+		stretch    = 62.0
+		slant      = 3
+		drift      = 0.06
+		litWidth   = 56.0
+		edge       = 5.0
+		glintSpeed = 34.0
+		glintEvery = 300.0 // columns from one glint to the next
+		glintReach = 5.0
+		glint      = 0.75
 	)
-	lit := m.seconds() / revealTime.Seconds() * litWidth
-	c := aurora.at(float64(x+slant*y)/stretch - m.seconds()*drift)
-	return ink.mix(c, (lit-float64(x))/edge)
+	pos := float64(x + slant*y)
+	c := m.colors().at(pos/stretch - m.seconds()*drift)
+	if in := m.progress(m.startedAt, revealTime); in < 1 {
+		return c.mix(white, bump(pos, in*litWidth, edge))
+	}
+	return c.mix(white, glint*bump(pos, math.Mod(m.seconds()*glintSpeed, glintEvery), glintReach))
 }
 
 // chips counts tasks by status, with words when there is room for them.
@@ -218,10 +255,11 @@ func (m model) slots(running int) string {
 		return tint(slate400, fmt.Sprintf("%d/%d slots", running, m.maxConcur))
 	}
 	const spacing = 0.12
+	c := m.colors()
 	var b strings.Builder
 	for i := range m.maxConcur {
 		if i < running {
-			b.WriteString(tint(aurora.at(float64(i)*spacing-m.seconds()*spacing), "● "))
+			b.WriteString(tint(c.at(float64(i)*spacing-m.seconds()*spacing), "● "))
 		} else {
 			b.WriteString(tint(slate600, "○ "))
 		}
@@ -240,32 +278,68 @@ func (m model) nextCheck() string {
 	return tint(slate500, "next check ") + tint(slate200, formatTook(left+time.Second-1))
 }
 
-// hairline is the rule under the header. While reviews run, a comet crosses it.
+// hairline is the rule under the header. Each run in progress sends a comet in
+// its model's color across it.
 func (m model) hairline(width int, g taskGroups) string {
 	const (
 		stretch = 120.0
 		drift   = 0.05
-		speed   = 46.0
-		rest    = 50
-		tail    = 16.0
+		speed   = 38.0
+		vary    = 22.0
+		rest    = 40
+		tail    = 15.0
 		base    = 0.30
 	)
-	head := math.Mod(m.seconds()*speed, float64(width+rest))
+	type comet struct {
+		head  float64
+		color rgb
+	}
+	var comets []comet
+	for _, t := range g.running {
+		for i, run := range t.Runs() {
+			if run.Status() != loop.StatusRunning {
+				continue
+			}
+			own := chance(t.ID(), uint64(i))
+			head := math.Mod(m.seconds()*(speed+vary*own)+own*float64(width), float64(width+rest))
+			comets = append(comets, comet{head: head, color: lookOf(run.Model()).color})
+		}
+	}
+	ring := m.colors()
+	drawn := m.drawnIn()
 	pulseColor, pulse := m.pulse(g)
 	return paint(strings.Repeat("─", width), func(i int) rgb {
-		hue := aurora.at(float64(i)/stretch - m.seconds()*drift)
-		c := slate700.mix(hue, base)
-		if behind := head - float64(i); len(g.running) > 0 && behind >= 0 {
-			c = c.mix(hue.mix(white, math.Exp(-behind)), math.Exp(-behind/tail))
+		c := slate700.mix(ring.at(float64(i)/stretch-m.seconds()*drift), base)
+		for _, k := range comets {
+			if behind := k.head - float64(i); behind >= 0 {
+				c = c.mix(k.color.mix(white, math.Exp(-behind/2)), math.Exp(-behind/tail))
+			}
 		}
-		return c.mix(pulseColor, pulse)
+		return drawn(c.mix(pulseColor, pulse), float64(i)/float64(width))
 	})
+}
+
+// drawnIn returns how lines draw themselves when a screen comes up: what they
+// look like at a place from 0, where they start, to 1. A white point leads.
+func (m model) drawnIn() func(c rgb, place float64) rgb {
+	const tip = 0.06
+	in := m.progress(m.screenAt, drawInTime)
+	if in == 1 {
+		return func(c rgb, _ float64) rgb { return c }
+	}
+	in *= 1 + 2*tip
+	return func(c rgb, place float64) rgb {
+		if place > in {
+			return m.night
+		}
+		return c.mix(white, bump(place, in, tip))
+	}
 }
 
 func (m model) pollErrorBanner(width int) string {
 	const bg = 0.82
 	text := " ▲ poll error: " + errorText(m.lastPollErr) + " (still listening)"
-	return onBackground(rose.mix(ink, bg), pad(bold(tint(rose, fit(text, width))), width))
+	return onBackground(rose.mix(m.night, bg), pad(bold(tint(rose, fit(text, width))), width))
 }
 
 // borderLook is how a panel's border glows. energy is how far it leaves gray
@@ -286,15 +360,17 @@ func (m model) panel(title, hint string, body []string, width, rows int, look bo
 		corners = 6 // "╭─ " before the title, " " after it, "─╮" at the end
 		minFill = 2
 	)
+	ring, drawn := m.colors(), m.drawnIn()
 	edge := func(x, y int) rgb {
-		hue := aurora.at(float64(x+slant*y)/stretch - m.seconds()*drift)
-		return slate700.mix(hue, look.energy).mix(look.pulseColor, look.pulse)
+		hue := ring.at(float64(x+slant*y)/stretch - m.seconds()*drift)
+		c := slate700.mix(hue, look.energy).mix(look.pulseColor, look.pulse)
+		return drawn(c, float64(x+slant*y)/float64(width+slant*rows))
 	}
 	stroke := func(s string, x, y int) string {
 		return paint(s, func(i int) rgb { return edge(x+i, y) })
 	}
 
-	heading := bold(paint(title, func(i int) rgb {
+	heading := bold(paint(decode(title, m.progress(m.screenAt, drawInTime), m.seconds()), func(i int) rgb {
 		return slate400.mix(edge(i, 0).mix(white, lighten), look.energy)
 	}))
 	if hint != "" {
@@ -340,12 +416,6 @@ func (m model) footer(width int, g taskGroups) string {
 		dimmed = 0.55
 		swing  = 0.45
 	)
-	var keys []string
-	if m.loadPRs != nil {
-		keys = append(keys, keyHelp("p", "pick PRs"))
-	}
-	keys = append(keys, keyHelp("q", "quit"))
-
 	right := tint(slate600.mix(emerald, dimmed+swing*math.Sin(m.seconds()*breath)), "●") + tint(slate400, " listening")
 	switch {
 	case m.lastPollErr != nil:
@@ -353,7 +423,21 @@ func (m model) footer(width int, g taskGroups) string {
 	case len(g.running) > 0:
 		right = tint(sky, m.spinner(0)) + tint(slate400, fmt.Sprintf(" %d active", len(g.running)))
 	}
-	return spread(strings.Join(keys, "  "), right, width)
+
+	keys := []string{keyHelp("q", "quit"), keyHelp("z", "sky"), keyHelp("t", "theme")}
+	if m.loadPRs != nil {
+		keys = slices.Insert(keys, 1, keyHelp("p", "pick PRs"))
+	}
+	return spread(m.fitKeys(keys, width-visibleWidth(right)-1), right, width)
+}
+
+// fitKeys joins the keys that fit in width, most needed first.
+func (m model) fitKeys(keys []string, width int) string {
+	const gap = "  "
+	for len(keys) > 1 && visibleWidth(strings.Join(keys, gap)) > width {
+		keys = keys[:len(keys)-1]
+	}
+	return strings.Join(keys, gap)
 }
 
 func keyHelp(key, does string) string {

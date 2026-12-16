@@ -82,6 +82,7 @@ func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 		agyWeight:      defaultAgyWeight,
 		claudeWeight:   defaultClaudeWeight,
 		codexWeight:    defaultCodexWeight,
+		palette:        palettes[0],
 	}
 	src := &stubSource{
 		called: atomic.Int32{},

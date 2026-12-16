@@ -24,6 +24,8 @@ const (
 	demoMoreSteps    = 22
 	demoMinPause     = 350 * time.Millisecond
 	demoMorePause    = 900 * time.Millisecond
+	demoBurstOneIn   = 5
+	demoBurst        = 7
 	demoFailOneIn    = 7
 	demoFilePerm     = 0o600
 	demoOutagePoll   = 5
@@ -117,6 +119,7 @@ func newDemoSession(_ context.Context) (session, error) {
 			agyWeight:      defaultAgyWeight,
 			claudeWeight:   defaultClaudeWeight,
 			codexWeight:    defaultCodexWeight,
+			palette:        palettes[0],
 		},
 		source:  source,
 		lister:  source,
@@ -185,7 +188,13 @@ func (r demoRunner) Run(ctx context.Context, _ trigger.PullRequest, _ prompt.Fil
 	for range demoMinSteps + rand.IntN(demoMoreSteps) {
 		select {
 		case <-time.After(demoMinPause + rand.N(demoMorePause)):
-			emit(demoOutput[rand.IntN(len(demoOutput))])
+			lines := 1
+			if rand.IntN(demoBurstOneIn) == 0 {
+				lines += rand.IntN(demoBurst)
+			}
+			for range lines {
+				emit(demoOutput[rand.IntN(len(demoOutput))])
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}

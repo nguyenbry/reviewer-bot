@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"image/color"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -37,6 +41,13 @@ var (
 	amber   = rgb{r: 251, g: 191, b: 36}
 )
 
+// rgbOf drops what a color has beyond 24 bits.
+func rgbOf(c color.Color) rgb {
+	const drop = 8 // color.Color has 16 bits for each channel
+	r, g, b, _ := c.RGBA()
+	return rgb{r: uint8(r >> drop), g: uint8(g >> drop), b: uint8(b >> drop)} //nolint:gosec // G115: RGBA returns 16-bit values
+}
+
 // mix returns the color t of the way from c to other, with t held to 0..1.
 func (c rgb) mix(other rgb, t float64) rgb {
 	t = min(max(t, 0), 1)
@@ -50,15 +61,66 @@ func (c rgb) mix(other rgb, t float64) rgb {
 // visible jump.
 type ring [3]rgb
 
-// aurora is the app's signature gradient.
-var aurora = ring{violet, fuchsia, sky}
-
 // at returns the ring's color at pos, where every whole number is the same
 // point on it.
 func (r ring) at(pos float64) rgb {
 	scaled := (pos - math.Floor(pos)) * float64(len(r))
 	i := int(scaled)
 	return r[i%len(r)].mix(r[(i+1)%len(r)], scaled-float64(i))
+}
+
+// palette is a color theme. It sets the ring that borders, the logo and the sky
+// drift through. Status and model colors mean something, so they never change.
+type palette struct {
+	name string
+	ring ring
+}
+
+var palettes = [...]palette{
+	{name: "aurora", ring: ring{violet, fuchsia, sky}},
+	{name: "ember", ring: ring{{r: 244, g: 63, b: 94}, {r: 251, g: 146, b: 60}, {r: 250, g: 214, b: 90}}},
+	{name: "ocean", ring: ring{{r: 37, g: 99, b: 235}, {r: 34, g: 211, b: 238}, {r: 110, g: 231, b: 203}}},
+	{name: "forest", ring: ring{{r: 16, g: 150, b: 110}, {r: 163, g: 230, b: 83}, {r: 45, g: 212, b: 191}}},
+	{name: "sakura", ring: ring{{r: 244, g: 114, b: 182}, {r: 253, g: 196, b: 214}, {r: 167, g: 139, b: 250}}},
+	{name: "moonlight", ring: ring{{r: 96, g: 112, b: 160}, {r: 226, g: 232, b: 245}, {r: 129, g: 161, b: 222}}},
+}
+
+var errUnknownTheme = errors.New("unknown theme")
+
+// paletteNamed returns the palette called name, or the first one for "".
+func paletteNamed(name string) (palette, error) {
+	if name == "" {
+		return palettes[0], nil
+	}
+	names := make([]string, 0, len(palettes))
+	for _, p := range palettes {
+		if strings.EqualFold(p.name, name) {
+			return p, nil
+		}
+		names = append(names, p.name)
+	}
+	return palette{}, fmt.Errorf("%w %q, pick one of %s", errUnknownTheme, name, strings.Join(names, ", "))
+}
+
+// next returns the palette after p, starting over after the last.
+func (p palette) next() palette {
+	i := slices.Index(palettes[:], p)
+	return palettes[(i+1)%len(palettes)]
+}
+
+// colors is what one frame is drawn with.
+type colors struct {
+	ring
+	// night is what fades sink into: the terminal's own background when it is
+	// known, so nothing leaves a box around itself.
+	night rgb
+}
+
+// near reports whether c and other look the same.
+func (c rgb) near(other rgb) bool {
+	const visible = 4
+	apart := func(a, b uint8) bool { return max(a, b)-min(a, b) >= visible }
+	return !apart(c.r, other.r) && !apart(c.g, other.g) && !apart(c.b, other.b)
 }
 
 // brush writes colored cells, repeating a color code only when it changes. It
@@ -101,7 +163,7 @@ func (b *brush) cell(r rune, fg rgb) {
 
 // cellOn draws r in fg on bg.
 func (b *brush) cellOn(r rune, fg, bg rgb) {
-	if !b.hasFG || b.fg != fg {
+	if r != ' ' && (!b.hasFG || b.fg != fg) {
 		b.buf = appendColor(b.buf, foreground, fg)
 		b.fg, b.hasFG = fg, true
 	}
@@ -151,69 +213,6 @@ func onBackground(c rgb, s string) string {
 }
 
 func link(url, s string) string { return ansi.SetHyperlink(url) + s + ansi.ResetHyperlink() }
-
-// wave draws two layers of drifting hills, rows high, as background scenery.
-func wave(width, rows int, seconds float64) []string {
-	const (
-		cellSteps  = 8 // "▁" to "█"
-		colorWidth = 150.0
-		colorDrift = 0.025
-		hueGap     = 0.3 // between the two layers
-	)
-	// Each layer is two sine waves of different lengths moving against each
-	// other, so the hills never quite repeat.
-	type layer struct {
-		stretch, speed, level float64
-		dimTop, dimBottom     float64 // how far it sinks into the dark
-	}
-	nearHills := layer{stretch: 0.052, speed: 0.55, level: 0.40, dimTop: 0.25, dimBottom: 0.95}
-	farHills := layer{stretch: 0.037, speed: -0.38, level: 0.58, dimTop: 0.66, dimBottom: 0.96}
-	dim := func(hue rgb, l layer, depth float64) rgb {
-		return hue.mix(ink, l.dimTop+(l.dimBottom-l.dimTop)*depth)
-	}
-	blocks := []rune(" ▁▂▃▄▅▆▇█")
-	height := func(x int, l layer) int {
-		pos, shift := float64(x)*l.stretch, seconds*l.speed
-		swell := 0.26*math.Sin(pos+shift) + 0.16*math.Sin(pos*2.3-shift*0.7)
-		return int((l.level + swell) * float64(rows*cellSteps))
-	}
-	type column struct {
-		near, far       int // heights in eighths of a cell
-		nearHue, farHue rgb
-	}
-	columns := make([]column, width)
-	for x := range columns {
-		hue := float64(x)/colorWidth - seconds*colorDrift
-		columns[x] = column{
-			near:    height(x, nearHills),
-			far:     height(x, farHills),
-			nearHue: aurora.at(hue),
-			farHue:  aurora.at(hue + hueGap),
-		}
-	}
-
-	lines := make([]string, 0, rows)
-	for y := range rows {
-		floor := (rows - 1 - y) * cellSteps
-		depth := float64(y) / float64(rows)
-		b := newBrush(width)
-		for _, c := range columns {
-			near := min(max(c.near-floor, 0), cellSteps)
-			far := min(max(c.far-floor, 0), cellSteps)
-			front, back := dim(c.nearHue, nearHills, depth), dim(c.farHue, farHills, depth)
-			switch {
-			case near > 0 && near < cellSteps && far == cellSteps:
-				b.cellOn(blocks[near], front, back)
-			case near >= far && near > 0:
-				b.cell(blocks[near], front)
-			default:
-				b.cell(blocks[far], back)
-			}
-		}
-		lines = append(lines, b.String())
-	}
-	return lines
-}
 
 // modelLook is how one model family appears everywhere in the TUI.
 type modelLook struct {

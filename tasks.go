@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
 )
@@ -102,50 +103,11 @@ func (m model) taskLines(g taskGroups, rows, width int) []string {
 	}
 	lines = lines[:min(len(lines), rows)]
 
-	if len(active) == 0 {
-		return m.overWave(lines, rows, width)
+	// Output still grows under running tasks, so leave them plenty of room.
+	if free := rows - len(lines); len(active) == 0 || free >= sceneMinRoom {
+		return m.underScene(lines, rows, width)
 	}
 	return lines
-}
-
-// overWave puts the wave at the bottom of a panel whose lines leave room for it.
-func (m model) overWave(lines []string, rows, width int) []string {
-	free := rows - len(lines) - 1
-	if free < waveMinRows {
-		return lines
-	}
-	height := min(free, waveMaxRows)
-	lines = append(lines, make([]string, rows-len(lines)-height)...)
-	return append(lines, wave(width, height, m.seconds())...)
-}
-
-// welcome fills the panel before the first task: a greeting over the wave.
-func (m model) welcome(rows, width int) []string {
-	const (
-		waveShare = 2
-		bright    = 0.5
-	)
-	greeting := []string{
-		bold(shimmer("Listening for pull requests", slate400, white, m.seconds())),
-		m.nextCheck(),
-	}
-	if m.loadPRs != nil {
-		greeting = append(greeting, "", tint(slate500, "press ")+bold(tint(violet.mix(white, bright), "p"))+tint(slate500, " to pick one yourself"))
-	}
-
-	height := min(rows/waveShare, waveMaxRows)
-	if height < waveMinRows {
-		height = 0
-	}
-	top := max(0, (rows-height-len(greeting)+1)/2)
-	lines := make([]string, top, rows)
-	for _, line := range greeting {
-		lines = append(lines, strings.Repeat(" ", max(0, (width-visibleWidth(line))/2))+line)
-	}
-	if blank := rows - height - len(lines); blank > 0 {
-		lines = append(lines, make([]string, blank)...)
-	}
-	return append(lines, wave(width, height, m.seconds())...)
 }
 
 // outputBudget shares the rows left for trailing output between the runs that
@@ -196,7 +158,8 @@ func (m model) runningCard(t loop.Task, width int, budget *outputBudget) []strin
 	if width >= timeoutBarMin {
 		right = m.timeoutBar(t) + " " + right
 	}
-	lines := []string{spread(tint(sky, m.spinner(t.ID()))+" "+m.prLabel(t.PR(), white, slate200), right, width)}
+	title := decode(oneLine(t.PR().Title()), m.arrived(t), m.seconds())
+	lines := []string{spread(tint(sky, m.spinner(t.ID()))+" "+m.prRef(t.PR(), white)+"  "+tint(slate200, title), right, width)}
 
 	runs := t.Runs()
 	modelWidth, promptWidth := 0, 0
@@ -218,11 +181,13 @@ func (m model) runningCard(t loop.Task, width int, budget *outputBudget) []strin
 			row += strings.Repeat(" ", promptGap) + pad(tint(slate400.mix(white, glow), run.Prompt().Name()), promptWidth)
 		}
 		if err := run.Err(); err != nil {
-			row += "  " + tint(rose, errorText(err))
+			row += "  " + tint(rose, m.breaking(run))
 		}
 		took := ""
 		if run.Status() != loop.StatusRunning {
 			took = tint(statusColor(run.Status()).mix(slate500, 1-glow), formatTook(run.Duration(m.now)))
+		} else if width >= timeoutBarMin {
+			took = m.pulseLine(t, i) + blank(tookWidth+1) // under the timeout bar
 		}
 		lines = append(lines, spread(row, took, width))
 		lines = append(lines, m.outputTrail(run, "  "+tint(look.color, stem)+"   ", budget)...)
@@ -246,9 +211,14 @@ func (m model) outputTrail(run loop.Run, indent string, budget *outputBudget) []
 			continue
 		}
 		age := float64(len(out)-1-i) / float64(loop.MaxTrailingOutputLines)
-		lines = append(lines, indent+tint(slate500.mix(ink, age*deepest), line))
+		lines = append(lines, indent+tint(slate500.mix(m.night, age*deepest), line))
 	}
 	return lines
+}
+
+// timeoutUsed is how much of the per-run timeout a task has used, from 0 to 1.
+func (m model) timeoutUsed(t loop.Task) float64 {
+	return min(float64(t.Duration(m.now))/float64(m.taskTimeout), 1)
 }
 
 // timeoutBar shows how much of the per-run timeout is used. It warms up as the
@@ -260,14 +230,15 @@ func (m model) timeoutBar(t loop.Task) string {
 		stretch  = 26.0
 		drift    = 0.15
 	)
-	used := min(float64(t.Duration(m.now))/float64(m.taskTimeout), 1)
+	used := m.timeoutUsed(t)
 	halves := int(used * timeoutBarWidth * 2)
 	bar := strings.Repeat("━", halves/2)
 	if halves%2 == 1 {
 		bar += "╸"
 	}
+	ring := m.colors()
 	filled := paint(bar, func(i int) rgb {
-		c := aurora.at(float64(i)/stretch - m.seconds()*drift)
+		c := ring.at(float64(i)/stretch - m.seconds()*drift)
 		c = c.mix(amber, (used-warmFrom)/(warmTo-warmFrom))
 		return c.mix(rose, (used-warmTo)/(1-warmTo))
 	})
@@ -296,9 +267,11 @@ func (m model) finishedRows(t loop.Task, width int) []string {
 	right := modelGlyphs(t) +
 		strings.Repeat(" ", max(1, tookWidth-visibleWidth(took))) + took +
 		tint(slate600, strings.Repeat(" ", max(1, agoWidth-visibleWidth(ago)))+ago)
-	lines := []string{spread(
-		tint(c, statusMark(t.Status()))+" "+m.prLabel(t.PR(), slate400.mix(c, glow), slate500.mix(white, glow)), right, width,
-	)}
+	left := tint(c, statusMark(t.Status())) + " " + m.prLabel(t.PR(), slate400.mix(c, glow), slate500.mix(white, glow))
+	if room := width - visibleWidth(left) - visibleWidth(right) - sparkleGap; glow > 0 && t.Status() == loop.StatusSuccess && room > 0 {
+		left += "  " + sparkle(room, c, glow, t.ID(), m.seconds())
+	}
+	lines := []string{spread(left, right, width)}
 
 	for _, run := range t.Runs() {
 		if run.Err() == nil {
@@ -306,9 +279,21 @@ func (m model) finishedRows(t loop.Task, width int) []string {
 		}
 		look := lookOf(run.Model())
 		row := "  " + tint(look.color, "╰─ ") + m.runName(t, run)
-		lines = append(lines, fit(row+"  "+tint(rose, errorText(run.Err())), width))
+		lines = append(lines, fit(row+"  "+tint(rose, m.breaking(run)), width))
 	}
 	return lines
+}
+
+// arrived is how far a task that just started is through appearing.
+func (m model) arrived(t loop.Task) float64 {
+	const appear = 900 * time.Millisecond
+	return min(float64(t.Duration(m.now))/float64(appear), 1)
+}
+
+// breaking is a failed run's error, settling out of static when it is new.
+func (m model) breaking(run loop.Run) string {
+	const settle = 1200 * time.Millisecond
+	return decode(errorText(run.Err()), m.progress(run.FinishedAt(), settle), m.seconds())
 }
 
 func (m model) runMark(t loop.Task, run loop.Run) string {

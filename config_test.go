@@ -66,6 +66,22 @@ func TestLoadConfigSecondPromptFileIsOptional(t *testing.T) {
 	}
 }
 
+func TestLoadConfigTheme(t *testing.T) {
+	t.Parallel()
+
+	for raw, want := range map[string]string{"": "aurora", " Ember ": "ember", "moonlight": "moonlight"} {
+		env := fullTestEnv()
+		env["THEME"] = raw
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("THEME=%q: loadConfig() error = %v", raw, err)
+		}
+		if cfg.palette.name != want {
+			t.Errorf("THEME=%q: palette = %s, want %s", raw, cfg.palette.name, want)
+		}
+	}
+}
+
 func TestLoadConfigCustomModelWeights(t *testing.T) {
 	t.Parallel()
 
@@ -175,6 +191,11 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 			name:  "non-numeric model weight",
 			patch: map[string]string{"CODEX_WEIGHT": "off"},
 			want:  errInvalidWeightEnv,
+		},
+		{
+			name:  "unknown theme",
+			patch: map[string]string{"THEME": "beige"},
+			want:  errUnknownTheme,
 		},
 		{
 			name: "all models disabled",
