@@ -111,7 +111,7 @@ func TestLoopRespectsConcurrencyLimitAndFIFOQueue(t *testing.T) {
 	var startOrder []int
 
 	l, err := New(src, runner, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
@@ -211,7 +211,7 @@ func TestLoopDeduplicatesActiveIdempotencyKey(t *testing.T) {
 	})
 
 	l, err := New(src, runner, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   15 * time.Millisecond,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
@@ -277,7 +277,7 @@ func TestLoopEnforcesPerTaskTimeout(t *testing.T) {
 
 	errored := make(chan Task, 1)
 	l, err := New(src, runner, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    60 * time.Millisecond,
@@ -300,8 +300,8 @@ func TestLoopEnforcesPerTaskTimeout(t *testing.T) {
 
 	select {
 	case task := <-errored:
-		if !errors.Is(task.Err(), context.DeadlineExceeded) {
-			t.Fatalf("task err = %v, want context.DeadlineExceeded", task.Err())
+		if !errors.Is(task.Runs()[0].Err(), context.DeadlineExceeded) {
+			t.Fatalf("task err = %v, want context.DeadlineExceeded", task.Runs()[0].Err())
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for timed-out task")
@@ -331,7 +331,7 @@ func TestLoopSurfacesPollErrorsAndKeepsListening(t *testing.T) {
 	succeededCh := make(chan Task, 1)
 
 	l, err := New(src, runner, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   15 * time.Millisecond,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -410,7 +410,7 @@ func TestLoopStreamsBoundedTrailingOutputAndClearsOnFinish(t *testing.T) {
 
 	wantTail := []string{"line 4", "line 5", "line 6", "line 7", "line 8"}
 	l, err := New(src, runner, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -419,9 +419,9 @@ func TestLoopStreamsBoundedTrailingOutputAndClearsOnFinish(t *testing.T) {
 			if !ok {
 				return
 			}
-			if u.Task.Status() == StatusRunning && slices.Equal(u.Task.Output(), wantTail) {
+			if u.Task.Status() == StatusRunning && slices.Equal(u.Task.Runs()[0].Output(), wantTail) {
 				select {
-				case sawTail <- u.Task.Output():
+				case sawTail <- u.Task.Runs()[0].Output():
 				default:
 				}
 			}
@@ -453,8 +453,8 @@ func TestLoopStreamsBoundedTrailingOutputAndClearsOnFinish(t *testing.T) {
 	close(release)
 	select {
 	case task := <-finished:
-		if len(task.Output()) != 0 {
-			t.Fatalf("finished task retained output %q, want empty", task.Output())
+		if len(task.Runs()[0].Output()) != 0 {
+			t.Fatalf("finished task retained output %q, want empty", task.Runs()[0].Output())
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for task completion")
@@ -503,7 +503,7 @@ func TestLoopManualEnqueueRespectsQueueLimitAndDedup(t *testing.T) {
 	completed := 0
 
 	l, err := New(src, runner, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,

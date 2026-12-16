@@ -74,7 +74,7 @@ func main() {
 		stderrLogger.Fatal("gh preflight failed", "err", err)
 	}
 
-	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, promptFile, router.Summary(), skippedCLIs); err != nil {
+	if err := run(context.Background(), os.Stdin, os.Stdout, os.Environ(), cfg, poller, poller, router, []prompt.File{promptFile}, router.Summary(), skippedCLIs); err != nil {
 		stderrLogger.Error("reviewer-bot exited with error", "err", err)
 		os.Exit(1)
 	}
@@ -110,7 +110,7 @@ func run(
 	source loop.Source,
 	lister prLister,
 	router loop.Router,
-	promptFile prompt.File,
+	prompts []prompt.File,
 	modelLabel string,
 	skippedCLIs []skippedCLI,
 ) error {
@@ -122,7 +122,7 @@ func run(
 
 	var p *tea.Program
 	runnerLoop, err := loop.NewWithRouter(source, router, loop.Config{
-		Prompt:         promptFile,
+		Prompts:        prompts,
 		PollInterval:   cfg.pollInterval,
 		MaxConcurrency: cfg.maxConcurrency,
 		TaskTimeout:    cfg.taskTimeout,

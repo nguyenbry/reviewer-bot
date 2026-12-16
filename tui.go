@@ -475,32 +475,35 @@ func (m model) needsSpinner() bool {
 }
 
 func (m *model) recordTask(t loop.Task) {
-	var (
-		prevStatus loop.Status
-		existed    bool
-	)
+	var seen []loop.Run
 	if idx, ok := m.taskIndex[t.ID()]; ok {
-		prevStatus = m.tasks[idx].Status()
-		existed = true
+		seen = m.tasks[idx].Runs()
 		m.tasks[idx] = t
 	} else {
 		m.taskIndex[t.ID()] = len(m.tasks)
 		m.tasks = append(m.tasks, t)
 	}
 
-	if existed && prevStatus == t.Status() {
-		return
+	for i, run := range t.Runs() {
+		if i < len(seen) && seen[i].Status() == run.Status() {
+			continue
+		}
+		m.logRun(t, run)
 	}
+}
 
-	switch t.Status() {
+// logRun logs the status that run just moved to.
+func (m *model) logRun(t loop.Task, run loop.Run) {
+	logger := m.logger.With("id", t.ID(), "pr", t.PR().String(), "model", run.Model())
+	switch run.Status() {
 	case loop.StatusPending:
-		m.logger.Info("task queued", "id", t.ID(), "pr", t.PR().String(), "model", t.Model())
+		logger.Info("task queued")
 	case loop.StatusRunning:
-		m.logger.Info("task started", "id", t.ID(), "pr", t.PR().String(), "model", t.Model())
+		logger.Info("task started")
 	case loop.StatusSuccess:
-		m.logger.Info("task succeeded", "id", t.ID(), "pr", t.PR().String(), "model", t.Model(), "duration", t.Duration(m.now).Round(time.Millisecond))
+		logger.Info("task succeeded", "duration", run.Duration(m.now).Round(time.Millisecond))
 	case loop.StatusError:
-		m.logger.Error("task failed", "id", t.ID(), "pr", t.PR().String(), "model", t.Model(), "err", t.Err())
+		logger.Error("task failed", "err", run.Err())
 	}
 }
 
@@ -716,11 +719,9 @@ func (m model) renderTasks(maxRows, innerWidth int) string {
 	lines := make([]string, 0, maxRows)
 	for i := len(m.tasks) - 1; i >= 0 && len(lines) < maxRows; i-- {
 		t := m.tasks[i]
-		lines = append(lines, m.renderTaskRow(t, innerWidth))
-		if t.Status() != loop.StatusRunning {
-			continue
-		}
-		out := t.Output()
+		run := t.Runs()[0]
+		lines = append(lines, m.renderTaskRow(t, run, innerWidth))
+		out := run.Output()
 		if len(out) == 0 {
 			continue
 		}
@@ -747,7 +748,7 @@ func (m model) renderTasks(maxRows, innerWidth int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m model) renderTaskRow(t loop.Task, innerWidth int) string {
+func (m model) renderTaskRow(t loop.Task, run loop.Run, innerWidth int) string {
 	var badge string
 	switch t.Status() {
 	case loop.StatusPending:
@@ -762,7 +763,7 @@ func (m model) renderTaskRow(t loop.Task, innerWidth int) string {
 	}
 
 	left := badge + "  " + m.styles.prRef.Render(t.PR().String())
-	if modelName := t.Model(); modelName != "" {
+	if modelName := run.Model(); modelName != "" {
 		left += "  " + m.renderModelBadge(modelName)
 	}
 	var right string
@@ -770,7 +771,7 @@ func (m model) renderTaskRow(t loop.Task, innerWidth int) string {
 		right = m.styles.duration.Render(d.String())
 	}
 
-	if err := t.Err(); err != nil {
+	if err := run.Err(); err != nil {
 		errSpace := innerWidth - lipgloss.Width(left) - lipgloss.Width(right) - panelInnerChrome
 		if errSpace >= minErrorSpaceCols {
 			left += "  " + m.styles.errDetail.Render(truncateRunes(oneLine(err.Error()), errSpace))

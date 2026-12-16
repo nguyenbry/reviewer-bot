@@ -45,9 +45,9 @@ A task is a single local process execution kicked off for a triggered PR.
 
 - Consumer-defined interfaces: `Source` (`Poll(ctx) ([]trigger.PullRequest, error)`), `Runner` (`Model() string`, `Run(ctx, trigger.PullRequest, prompt.File, emit func(string)) error`), and `Router` (`Select(trigger.PullRequest) Runner`).
 - `WeightedRouter` normalizes entry weights by their GCD and selects runners randomly according to the resulting probabilities. At startup, `selectAvailableRunners` probes `AgyRunner` (weight 2), `ClaudeRunner` (weight 1), and `CodexRunner` (weight 1) concurrently, drops any unavailable CLIs (logging warnings in the TUI), crashes if zero CLIs are available, and re-proportionalizes the remaining weights automatically (e.g., `2/4 · 1/4 · 1/4` with all three, `2/3 · 1/3` if `codex` is missing, `1/2 · 1/2` if `agy` is missing, or `1/1` if only one is available). `SingleRunner` adapts a single `Runner` when no split is needed.
-- Single-owner coordinator (`Loop.Run(ctx)`): one poller goroutine feeds `pollCh` without overlapping polls; the coordinator owns the ephemeral in-memory FIFO queue, `active` idempotency-key map, and `running` count with no mutexes; up to `MAX_CONCURRENCY` workers run concurrently (designed for ~4–5 max concurrent runners). Each queued task records the model chosen by the `Router` on `Task.Model()`.
+- Single-owner coordinator (`Loop.Run(ctx)`): one poller goroutine feeds `pollCh` without overlapping polls; the coordinator owns the ephemeral in-memory FIFO queue, `active` idempotency-key map, and `running` count with no mutexes; up to `MAX_CONCURRENCY` tasks run concurrently. A task holds one `Run` per prompt file; its runs start together, and the task keeps its slot until the last one finishes. The `Router` picks a model for each run separately.
 - Active idempotency deduplication skips duplicate triggers when a task for the same `<owner>/<name>#<number>` is already `Pending` or `Running`.
-- `Task` snapshot derives `Status()` from lifecycle timestamps and error so impossible states cannot be represented.
+- `Run` derives `Status()` from its timestamps and error, and `Task` derives its status and duration from its runs, so impossible states cannot be represented. A task fails if any of its runs failed.
 - Emits `TaskUpdatedEvent`, `TaskSkippedEvent`, `PollFailedEvent`, and `PollSucceededEvent`; drains in-flight workers cleanly on `ctx` cancellation.
 
 ### Configuration & TUI (`config.go`, `main.go`, `tui.go`)
@@ -69,6 +69,6 @@ A task is a single local process execution kicked off for a triggered PR.
 
 ### Ephemeral Trailing Output per Running Task
 
-- Each `Running` task maintains a fixed 5-line (`loop.MaxTrailingOutputLines`) mutex-guarded ring buffer with ANSI stripping and non-blocking coalesced notifications (`atomic.Bool` dirty flag + buffered channel), so child process stdout pipes never backpressure on TUI rendering.
+- Each run in progress maintains a fixed 5-line (`loop.MaxTrailingOutputLines`) mutex-guarded ring buffer with ANSI stripping and non-blocking coalesced notifications (`atomic.Bool` dirty flag + buffered channel), so child process stdout pipes never backpressure on TUI rendering.
 - `task.lineWriter` splits stdout on `\n`, caps per-line memory at 128 KiB, and discards oversized line tails straight to `\n` so large tool outputs can never stall a child process.
 - The TUI renders up to 5 dim, width-truncated trailing lines (`  │ ...`) beneath each `Running` task and clears them automatically when the task transitions to `Success` or `Error`.

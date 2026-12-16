@@ -114,7 +114,7 @@ func TestModelDisplaysTasksErrorsAndPrettyLogs(t *testing.T) {
 
 	events := make(chan loop.Event, 8)
 	l, err := loop.New(&singlePollSource{pr: pr, sent: false}, staticErrRunner{model: "claude-opus-5-5", err: errSampleCommand}, loop.Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -272,7 +272,7 @@ func TestModelRendersTrailingOutputWhileRunningAndClearsOnFinish(t *testing.T) {
 	}
 
 	l, err := loop.New(&singlePollSource{pr: pr, sent: false}, runner, loop.Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
@@ -302,7 +302,7 @@ func TestModelRendersTrailingOutputWhileRunningAndClearsOnFinish(t *testing.T) {
 				t.Fatalf("expected model, got %T", updated)
 			}
 			if u, isTask := ev.(loop.TaskUpdatedEvent); isTask && u.Task.Status() == loop.StatusRunning {
-				if out := u.Task.Output(); len(out) == loop.MaxTrailingOutputLines && out[len(out)-1] == "line 6" {
+				if out := u.Task.Runs()[0].Output(); len(out) == loop.MaxTrailingOutputLines && out[len(out)-1] == "line 6" {
 					goto checkRunning
 				}
 			}

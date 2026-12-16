@@ -1,30 +1,32 @@
 // Package loop coordinates polling a trigger source, deduplicating active PRs
-// by idempotency key, queuing excess work in memory, and dispatching tasks to a
-// Runner within a bounded concurrency limit and per-task timeout.
+// by idempotency key, queuing excess work in memory, and dispatching tasks
+// within a bounded concurrency limit. Each task runs every prompt file at once,
+// each on a Runner picked for it and with its own timeout.
 package loop
 
 import (
 	"slices"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
 // MaxTrailingOutputLines is the maximum number of ephemeral trailing output
-// lines kept for a running task.
+// lines kept for each run in progress.
 const MaxTrailingOutputLines = 5
 
-// Status describes a task's current lifecycle phase.
+// Status describes the current lifecycle phase of a task or one of its runs.
 type Status uint8
 
 const (
-	// StatusPending means the task is waiting in the in-memory queue for a worker slot.
+	// StatusPending means waiting in the in-memory queue for a worker slot.
 	StatusPending Status = iota
-	// StatusRunning means the task is currently executing in a worker.
+	// StatusRunning means currently executing.
 	StatusRunning
-	// StatusSuccess means the task finished with a nil error (exit code 0).
+	// StatusSuccess means finished with a nil error (exit code 0).
 	StatusSuccess
-	// StatusError means the task failed to start, timed out, or exited non-zero.
+	// StatusError means failed to start, timed out, or exited non-zero.
 	StatusError
 )
 
@@ -43,18 +45,75 @@ func (s Status) String() string {
 	return "unknown"
 }
 
-// Task is an immutable snapshot of a queued, running, or completed task.
-// Status is derived from its lifecycle timestamps and error so impossible
+// span is when some work started and finished. Either time is zero until it
+// happens.
+type span struct {
+	startedAt  time.Time
+	finishedAt time.Time
+}
+
+// Duration returns how long the work has taken (using now while it runs), or
+// zero before it starts.
+func (s span) Duration(now time.Time) time.Duration {
+	if s.startedAt.IsZero() {
+		return 0
+	}
+	if !s.finishedAt.IsZero() {
+		return s.finishedAt.Sub(s.startedAt)
+	}
+	return max(0, now.Sub(s.startedAt))
+}
+
+func (s span) started() bool  { return !s.startedAt.IsZero() }
+func (s span) finished() bool { return !s.finishedAt.IsZero() }
+
+// Run is an immutable snapshot of one prompt file running on one model as part
+// of a Task. Status is derived from its span and error so impossible
 // combinations cannot be represented.
+type Run struct {
+	span
+
+	prompt prompt.File
+	model  string
+	output []string
+	err    error
+}
+
+// Prompt returns the prompt file this run sends to its model.
+func (r Run) Prompt() prompt.File { return r.prompt }
+
+// Model returns the model/runner identifier picked for this run.
+func (r Run) Model() string { return r.model }
+
+// Status derives the run's status from its span and error.
+func (r Run) Status() Status {
+	switch {
+	case r.finished() && r.err != nil:
+		return StatusError
+	case r.finished():
+		return StatusSuccess
+	case r.started():
+		return StatusRunning
+	default:
+		return StatusPending
+	}
+}
+
+// Output returns a copy of the ephemeral trailing output lines while running (up
+// to MaxTrailingOutputLines). It is empty once the run finishes.
+func (r Run) Output() []string { return slices.Clone(r.output) }
+
+// Err returns the execution error for a failed run, or nil otherwise.
+func (r Run) Err() error { return r.err }
+
+// Task is an immutable snapshot of one triggered pull request and its runs, one
+// per prompt file. The runs start together and the task ends with the last of
+// them, so its status and duration are derived from them.
 type Task struct {
 	id         uint64
 	pr         trigger.PullRequest
-	model      string
 	enqueuedAt time.Time
-	startedAt  time.Time
-	finishedAt time.Time
-	output     []string
-	err        error
+	runs       []Run
 }
 
 // ID returns the monotonic identifier for this task attempt.
@@ -63,58 +122,59 @@ func (t Task) ID() uint64 { return t.id }
 // PR returns the pull request that triggered this task.
 func (t Task) PR() trigger.PullRequest { return t.pr }
 
-// Model returns the model/runner identifier assigned to this task.
-func (t Task) Model() string { return t.model }
-
-// Status derives the task's status from its lifecycle milestones.
-func (t Task) Status() Status {
-	if !t.finishedAt.IsZero() {
-		if t.err != nil {
-			return StatusError
-		}
-		return StatusSuccess
-	}
-	if !t.startedAt.IsZero() {
-		return StatusRunning
-	}
-	return StatusPending
-}
-
 // EnqueuedAt returns when the task entered the in-memory queue.
 func (t Task) EnqueuedAt() time.Time { return t.enqueuedAt }
 
-// StartedAt returns when execution began, or the zero time while pending.
-func (t Task) StartedAt() time.Time { return t.startedAt }
+// Runs returns the task's runs in prompt order.
+func (t Task) Runs() []Run { return slices.Clone(t.runs) }
 
-// FinishedAt returns when execution ended, or the zero time while active.
-func (t Task) FinishedAt() time.Time { return t.finishedAt }
-
-// Output returns a copy of the ephemeral trailing output lines for a running
-// task (up to MaxTrailingOutputLines). It is empty once the task finishes.
-func (t Task) Output() []string { return slices.Clone(t.output) }
-
-// Duration returns the task's execution duration (using now while running),
-// or zero while still pending.
-func (t Task) Duration(now time.Time) time.Duration {
-	if t.startedAt.IsZero() {
-		return 0
+// Status derives the task's status from its runs: running until the last one
+// finishes, then an error if any of them failed.
+func (t Task) Status() Status {
+	span := t.span()
+	switch {
+	case span.finished() && slices.ContainsFunc(t.runs, func(r Run) bool { return r.err != nil }):
+		return StatusError
+	case span.finished():
+		return StatusSuccess
+	case span.started():
+		return StatusRunning
+	default:
+		return StatusPending
 	}
-	if !t.finishedAt.IsZero() {
-		return t.finishedAt.Sub(t.startedAt)
-	}
-	return max(0, now.Sub(t.startedAt))
 }
 
-// Err returns the execution error for a failed task, or nil otherwise.
-func (t Task) Err() error { return t.err }
+// Duration returns the time from the first run starting to the last one
+// finishing (using now while any run is going), or zero while still pending.
+func (t Task) Duration(now time.Time) time.Duration { return t.span().Duration(now) }
+
+// span covers every run. It is finished only when all of them are.
+func (t Task) span() span {
+	var whole span
+	for i, r := range t.runs {
+		if r.started() && (!whole.started() || r.startedAt.Before(whole.startedAt)) {
+			whole.startedAt = r.startedAt
+		}
+		if i == 0 || (whole.finished() && (!r.finished() || r.finishedAt.After(whole.finishedAt))) {
+			whole.finishedAt = r.finishedAt
+		}
+	}
+	return whole
+}
+
+// snapshot returns a copy that stays the same while the loop keeps updating t.
+func (t Task) snapshot() Task {
+	t.runs = slices.Clone(t.runs)
+	return t
+}
 
 // Event is emitted by Loop to observers (such as the TUI and logger).
 type Event interface {
 	isLoopEvent()
 }
 
-// TaskUpdatedEvent signals that a task was enqueued, started, emitted new
-// trailing output, or finished.
+// TaskUpdatedEvent signals that a task was enqueued or started, or that one of
+// its runs emitted new trailing output or finished.
 type TaskUpdatedEvent struct {
 	Task Task
 }

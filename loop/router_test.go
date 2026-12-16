@@ -13,16 +13,16 @@ import (
 
 type namedRunner struct {
 	model string
-	fn    func(ctx context.Context, pr trigger.PullRequest, emit func(string)) error
+	fn    func(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(string)) error
 }
 
 func (r namedRunner) Model() string { return r.model }
 
-func (r namedRunner) Run(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(string)) error {
+func (r namedRunner) Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(string)) error {
 	if r.fn == nil {
 		return nil
 	}
-	return r.fn(ctx, pr, emit)
+	return r.fn(ctx, pr, file, emit)
 }
 
 func TestWeightedRouterSplitAndSummary(t *testing.T) {
@@ -145,7 +145,7 @@ func TestLoopWithRouterAssignsModelPerTask(t *testing.T) {
 	doneCh := make(chan struct{})
 
 	l, err := NewWithRouter(src, router, Config{
-		Prompt:         testPrompt(t),
+		Prompts:        []prompt.File{testPrompt(t)},
 		PollInterval:   time.Hour,
 		MaxConcurrency: 3,
 		TaskTimeout:    5 * time.Second,
@@ -155,7 +155,7 @@ func TestLoopWithRouterAssignsModelPerTask(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			modelByPR[u.Task.PR().Number()] = u.Task.Model()
+			modelByPR[u.Task.PR().Number()] = u.Task.Runs()[0].Model()
 			if len(modelByPR) == 3 {
 				close(doneCh)
 			}
