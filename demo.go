@@ -84,7 +84,7 @@ func newDemoSession(_ context.Context) (session, error) {
 			return session{}, fmt.Errorf("demo pull request: %w", err)
 		}
 		age, draft := time.Duration(i*i+1)*13*time.Minute, i%5 == 3
-		prs = append(prs, trigger.NewSummary(pr, title, demoAuthors[i%len(demoAuthors)], draft, time.Now().Add(-age)))
+		prs = append(prs, trigger.NewSummary(pr.WithTitle(title).WithAuthor(demoAuthors[i%len(demoAuthors)]), draft, time.Now().Add(-age)))
 	}
 
 	router, err := loop.NewWeightedRouter(

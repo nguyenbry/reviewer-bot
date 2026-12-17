@@ -91,6 +91,7 @@ type PullRequest struct {
 	repo   Repo
 	number int
 	title  string
+	author string
 }
 
 // NewPullRequest constructs a validated PullRequest.
@@ -105,6 +106,7 @@ func NewPullRequest(repo Repo, number int) (PullRequest, error) {
 		repo:   repo,
 		number: number,
 		title:  "",
+		author: "",
 	}, nil
 }
 
@@ -112,14 +114,31 @@ func NewPullRequest(repo Repo, number int) (PullRequest, error) {
 // can open a pull request, so control characters that could drive a terminal
 // become spaces.
 func (p PullRequest) WithTitle(title string) PullRequest {
-	p.title = strings.Join(strings.FieldsFunc(title, func(r rune) bool {
+	p.title = printable(title)
+	return p
+}
+
+// WithAuthor returns a copy of p carrying the GitHub login of whoever opened it,
+// made printable like a title.
+func (p PullRequest) WithAuthor(login string) PullRequest {
+	p.author = printable(login)
+	return p
+}
+
+// printable puts s on one line, with control characters that could drive a
+// terminal turned into spaces.
+func printable(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
 		return unicode.IsControl(r) || unicode.IsSpace(r)
 	}), " ")
-	return p
 }
 
 // Title returns the pull request title, or "" when it is not known.
 func (p PullRequest) Title() string { return p.title }
+
+// Author returns the GitHub login of whoever opened the pull request, or "" when
+// it is not known.
+func (p PullRequest) Author() string { return p.author }
 
 // Repo returns the repository that owns this pull request.
 func (p PullRequest) Repo() Repo { return p.repo }
@@ -140,27 +159,23 @@ func (p PullRequest) IdempotencyKey() string {
 func (p PullRequest) String() string { return p.IdempotencyKey() }
 
 // Summary enriches a PullRequest with display metadata for interactive selection
-// in the TUI. Embedding PullRequest promotes Repo, Number, Title, URL,
+// in the TUI. Embedding PullRequest promotes Repo, Number, Title, Author, URL,
 // IdempotencyKey, and String without copying fields.
 type Summary struct {
 	PullRequest
-	author    string
 	draft     bool
 	updatedAt time.Time
 }
 
-// NewSummary builds a Summary around a validated PullRequest.
-func NewSummary(pr PullRequest, title, author string, draft bool, updatedAt time.Time) Summary {
+// NewSummary builds a Summary around a validated PullRequest that already
+// carries its title and author.
+func NewSummary(pr PullRequest, draft bool, updatedAt time.Time) Summary {
 	return Summary{
-		PullRequest: pr.WithTitle(title),
-		author:      strings.TrimSpace(author),
+		PullRequest: pr,
 		draft:       draft,
 		updatedAt:   updatedAt,
 	}
 }
-
-// Author returns the pull request author's GitHub login.
-func (s Summary) Author() string { return s.author }
 
 // Draft reports whether the pull request is currently a draft.
 func (s Summary) Draft() bool { return s.draft }

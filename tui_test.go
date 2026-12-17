@@ -372,7 +372,7 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 
 	summaries := make([]trigger.Summary, 0, pickerPRLimit)
 	for _, pr := range testPRs(t, slices.Repeat([]string{long}, pickerPRLimit)...) {
-		summaries = append(summaries, trigger.NewSummary(pr, long, "someone-with-a-long-name", true, time.Now()))
+		summaries = append(summaries, trigger.NewSummary(pr.WithTitle(long).WithAuthor("someone-with-a-long-name"), true, time.Now()))
 	}
 	states := map[string]func(r *rig){
 		"empty":  func(*rig) {},
@@ -688,7 +688,7 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 		if prErr != nil {
 			t.Fatalf("NewPullRequest: %v", prErr)
 		}
-		return trigger.NewSummary(pr, title, "alice", draft, now.Add(-15*time.Minute))
+		return trigger.NewSummary(pr.WithTitle(title).WithAuthor("alice"), draft, now.Add(-15*time.Minute))
 	}
 
 	summaries := []trigger.Summary{

@@ -325,7 +325,7 @@ func TestPollerListRecentSortsAndLimitsWithoutAffectingPollState(t *testing.T) {
 	}
 }
 
-func TestPullRequestTitleAndURL(t *testing.T) {
+func TestPullRequestTitleAuthorAndURL(t *testing.T) {
 	t.Parallel()
 
 	repo, err := ParseRepo("acme/app")
@@ -347,5 +347,10 @@ func TestPullRequestTitleAndURL(t *testing.T) {
 	}
 	if titled.IdempotencyKey() != pr.IdempotencyKey() {
 		t.Error("a title changed the idempotency key")
+	}
+
+	// So do logins, since the API can be any server.
+	if got := pr.WithAuthor(" maya\x1b[2J\n").Author(); got != "maya [2J" {
+		t.Errorf("Author() = %q, want control characters turned into spaces", got)
 	}
 }
