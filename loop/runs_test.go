@@ -95,6 +95,7 @@ func TestLoopRunsEveryPromptInOneSlot(t *testing.T) {
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			if u, ok := ev.(TaskUpdatedEvent); ok {
 				updates <- u.Task
@@ -205,6 +206,7 @@ func TestNewWithRouterRequiresAPrompt(t *testing.T) {
 			PollInterval:   time.Hour,
 			MaxConcurrency: 1,
 			TaskTimeout:    time.Second,
+			InitialNextID:  0,
 			OnEvent:        nil,
 		})
 		if !errors.Is(err, ErrNoPrompt) {

@@ -15,16 +15,18 @@ go run . --demo
 - **GitHub PR readiness trigger** — baselines open PRs on startup, then queues newly opened non-draft PRs and draft → ready transitions using conditional `ETag` (`304 Not Modified`) polling.
 - **Multi-CLI weighted routing** — supports `agy` (`gemini-4-neon-xhigh`), `claude` (`claude-opus-5-5`, `xhigh`), and `codex` (`gpt-6.3-astra`, `xhigh`) behind a single `loop.Runner` interface.
 - **Startup preflight & auto re-proportionalization** — concurrently checks which configured CLIs are available on `PATH` (crashing if zero are available, re-proportionalizing weights via GCD for the remaining CLIs) and verifies `gh` authentication + repository access before opening the TUI.
-- **Bounded concurrency, dedup & timeout kills** — in-memory FIFO queue with active idempotency deduplication, Unix process-group (`setpgid`) `SIGKILL` cleanup on timeout or quit, 5-line ephemeral trailing progress tail per running task, and 4 KiB bounded stderr capture.
+- **Bounded concurrency, dedup & process-tree kills (`x`)** — in-memory FIFO queue with active idempotency deduplication, full Unix process-tree (`SIGSTOP` + rescan + `SIGKILL` across `setpgid`/`setsid` descendants) cleanup on timeout, quit, or manual per-task kill (`x`), 5-line ephemeral trailing progress tail per running task, and 4 KiB bounded stderr capture.
 - **Optional second prompt** — set `CLAUDE_PROMPT_FILE_2` to review every pull request with two prompts at once, each on its own randomly picked model.
 - **Night sky and color themes (`z`, `t`)** — every running review is a lantern that bursts into a firework when it succeeds, in six color themes.
-- **Interactive PR picker (`p`)** — fetches the latest 20 open PRs so you can multi-select and manually queue reviews at any time.
+- **Interactive bot questions & approvals (`i`)** — `agy` (`agy acp --stdio`) and `claude` (`--input-format stream-json --permission-prompts host`) can pause mid-run to ask questions or request command approval (such as posting a GitHub review under a sandboxed Workspace admin policy). Pending requests appear as an amber waiting banner/chip on the dashboard; press `i` to approve/deny (`y`/`n`), choose numbered options (`1`–`9`), or type a custom reply (`c`).
+- **Interactive PR picker (`p`)** — lists all PRs (open, draft, merged, closed) in descending PR-number order, paginating seamlessly as you press `↓` with optimistic next-page prefetching near the bottom of the list.
+- **PostgreSQL history & wipe pane (`d`)** — requires `DATABASE_URL` at startup, probes connectivity, runs embedded `goose` migrations automatically before opening the TUI, persists completed reviews via `pgx/v5` + `sqlc` so the **Reviews**, **Models**, and **Sky** views repopulate across restarts, and provides a multi-select **Wipe Review History** pane (`d`) for bookkeeping cleanup.
 
 ## Supported CLIs
 
 | CLI | Model | Invocation mode (`RunningInString`) | Default weight |
 | --- | --- | --- | --- |
-| `agy` | `gemini-4-neon-xhigh` | `agy -p` | `2` (`AGY_WEIGHT`) |
+| `agy` | `gemini-4-neon-xhigh` | `agy acp` | `2` (`AGY_WEIGHT`) |
 | `claude` | `claude-opus-5-5` (`xhigh`) | `claude -p` | `1` (`CLAUDE_WEIGHT`) |
 | `codex` | `gpt-6.3-astra` (`xhigh`) | `codex exec` | `1` (`CODEX_WEIGHT`) |
 
@@ -65,9 +67,10 @@ Both runs work on the same pull request at the same time, so have each prompt as
    cp prompts/review.example.md prompts/claude.md
    ```
 
-2. **Configure `.env`** (all six core variables are required; startup fails fast naming any missing or invalid value):
+2. **Configure `.env`** (all seven core variables are required; startup probes Postgres, runs embedded goose migrations, and fails fast naming any missing or invalid value):
 
    ```dotenv
+   DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/reviewer_bot?sslmode=disable
    GITHUB_TOKEN=ghp_replace_with_your_token
    GITHUB_REPOS=owner/repo
    POLL_INTERVAL_SECONDS=30
@@ -128,10 +131,29 @@ The colors are made for a dark terminal with 24-bit color.
 ## Keybindings
 
 ### Dashboard
-- `p` — open the interactive **Pick Pull Requests** view (latest 20 open PRs)
+- `p` — open the interactive **Pick Pull Requests** view (all PRs, descending by PR number, paginated)
+- `i` — open the **Bot Questions** inbox to approve pending tool requests or answer bot questions
+- `x` — open the **Kill Running Tasks** pane to select and terminate individual running tasks (and their subprocess trees)
+- `d` — open the **Wipe Review History** pane to select and delete saved review rows
 - `z` — show the sky; press it again (or `esc`) to come back
 - `t` — switch to the next theme, here or on the sky screen
-- `q` / `ctrl+c` — quit and kill any running task process groups
+- `q` / `ctrl+c` — quit and kill any running task process trees
+
+### Bot Questions
+- `↑` / `↓` or `k` / `j` — choose an option
+- `1`–`9` — immediately select a numbered option
+- `y` / `n` — quick-allow or quick-deny permission prompts
+- `c` — type a custom free-text reply (for open questions)
+- `tab` / `shift+tab` — switch between multiple waiting bots
+- `enter` — submit highlighted option or typed reply
+- `esc` / `q` — return to the dashboard (leaving pending questions queued)
+
+### Kill Running Tasks
+- `↑` / `↓` or `k` / `j` — move cursor across running tasks
+- `space` — toggle selection on the highlighted running task
+- `a` — toggle select all / none
+- `enter` / `x` / `backspace` — kill selected running task(s) (or the highlighted task if none are checked)
+- `esc` / `q` — return to the dashboard
 
 ### PR Picker
 - `↑` / `↓` or `k` / `j` — move cursor
@@ -141,12 +163,20 @@ The colors are made for a dark terminal with 24-bit color.
 - `enter` — enqueue selected PRs (or the highlighted PR if none are checked)
 - `esc` / `q` — return to the dashboard
 
+### Wipe Review History
+- `↑` / `↓` or `k` / `j` — move cursor
+- `space` — toggle selection on the highlighted saved review
+- `a` — toggle select all / none
+- `enter` / `x` / `backspace` — delete selected rows (or the highlighted row if none are checked)
+- `esc` / `q` — return to the dashboard
+
 ## Development
 
 ```bash
-just demo    # the dashboard with made-up reviews
+just demo    # the dashboard with made-up reviews (no Postgres or tokens needed)
+just sqlc    # regenerate typed Postgres queries in store/sqlc/ from store/migrations and store/queries
 just fmt     # go fix + goimports + gci + gofumpt
-just verify  # build, vet, golangci-lint (incl. custom ruleguard rules), go fix -diff, go test
+just verify  # sqlc, build, vet, golangci-lint (incl. custom ruleguard rules), go fix -diff, go test
 just test -race ./...
 ```
 

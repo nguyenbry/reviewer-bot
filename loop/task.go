@@ -117,6 +117,20 @@ func (r Run) Printed() int { return r.printed }
 // Err returns the execution error for a failed run, or nil otherwise.
 func (r Run) Err() error { return r.err }
 
+// RestoreRun rebuilds a persisted Run snapshot from storage. Negative printed
+// counts are clamped to zero and trailing ephemeral output is omitted.
+func RestoreRun(file prompt.File, model string, startedAt, finishedAt time.Time, printed int, err error) Run {
+	return Run{
+		startedAt:  startedAt,
+		finishedAt: finishedAt,
+		prompt:     file,
+		model:      model,
+		output:     nil,
+		printed:    max(0, printed),
+		err:        err,
+	}
+}
+
 // Task is an immutable snapshot of one triggered pull request and its runs, one
 // per prompt file. The runs start together and the task ends with the last of
 // them, so its status and duration are derived from them.
@@ -125,6 +139,16 @@ type Task struct {
 	pr         trigger.PullRequest
 	enqueuedAt time.Time
 	runs       []Run
+}
+
+// RestoreTask rebuilds a persisted Task snapshot from storage.
+func RestoreTask(id uint64, pr trigger.PullRequest, enqueuedAt time.Time, runs []Run) Task {
+	return Task{
+		id:         id,
+		pr:         pr,
+		enqueuedAt: enqueuedAt,
+		runs:       slices.Clone(runs),
+	}
 }
 
 // ID returns the monotonic identifier for this task attempt.

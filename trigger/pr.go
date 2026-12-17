@@ -5,6 +5,7 @@ package trigger
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -158,27 +159,81 @@ func (p PullRequest) IdempotencyKey() string {
 // String returns "<owner>/<name>#<number>".
 func (p PullRequest) String() string { return p.IdempotencyKey() }
 
+// PRState describes whether a listed pull request is open, closed, or merged.
+type PRState uint8
+
+const (
+	// PRStateOpen reports an open pull request.
+	PRStateOpen PRState = iota
+	// PRStateClosed reports a closed, unmerged pull request.
+	PRStateClosed
+	// PRStateMerged reports a merged pull request.
+	PRStateMerged
+)
+
 // Summary enriches a PullRequest with display metadata for interactive selection
 // in the TUI. Embedding PullRequest promotes Repo, Number, Title, Author, URL,
 // IdempotencyKey, and String without copying fields.
 type Summary struct {
 	PullRequest
+	state     PRState
 	draft     bool
 	updatedAt time.Time
 }
 
-// NewSummary builds a Summary around a validated PullRequest that already
-// carries its title and author.
+// NewSummary builds a Summary for an open pull request around a validated
+// PullRequest that already carries its title and author.
 func NewSummary(pr PullRequest, draft bool, updatedAt time.Time) Summary {
+	return NewSummaryWithState(pr, PRStateOpen, draft, updatedAt)
+}
+
+// NewSummaryWithState builds a Summary carrying its open/closed/merged state.
+func NewSummaryWithState(pr PullRequest, state PRState, draft bool, updatedAt time.Time) Summary {
 	return Summary{
 		PullRequest: pr,
+		state:       state,
 		draft:       draft,
 		updatedAt:   updatedAt,
 	}
 }
+
+// State reports whether the pull request is open, closed, or merged.
+func (s Summary) State() PRState { return s.state }
 
 // Draft reports whether the pull request is currently a draft.
 func (s Summary) Draft() bool { return s.draft }
 
 // UpdatedAt returns when the pull request was last updated on GitHub.
 func (s Summary) UpdatedAt() time.Time { return s.updatedAt }
+
+// Page is one paginated slice of pull requests returned for browsing in the
+// picker. Its items are copied on construction and read so callers cannot
+// mutate a cached page through its backing slice.
+type Page struct {
+	items   []Summary
+	next    int
+	hasMore bool
+}
+
+// NewPage builds a Page carrying a copy of items and its pagination cursor.
+func NewPage(items []Summary, nextPage int, hasMore bool) Page {
+	if !hasMore || nextPage <= 0 {
+		hasMore = false
+		nextPage = 0
+	}
+	return Page{
+		items:   slices.Clone(items),
+		next:    nextPage,
+		hasMore: hasMore,
+	}
+}
+
+// Items returns a copy of the pull requests on this page.
+func (p Page) Items() []Summary { return slices.Clone(p.items) }
+
+// NextPage returns the 1-based page number to request next, or 0 when no more
+// pages follow.
+func (p Page) NextPage() int { return p.next }
+
+// HasMore reports whether another page is available after this one.
+func (p Page) HasMore() bool { return p.hasMore }

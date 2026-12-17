@@ -269,25 +269,49 @@ func TestPollerPaginationAndUntrustedLink(t *testing.T) {
 	}
 }
 
-func TestPollerListRecentSortsAndLimitsWithoutAffectingPollState(t *testing.T) {
+func TestPollerListPageSortsDescendingPaginatesAndPreservesPollState(t *testing.T) {
 	t.Parallel()
 
+	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		if q.Get("state") == "all" {
+			if q.Get("sort") != "created" || q.Get("direction") != "desc" {
+				t.Errorf("unexpected ListPage query: %s", r.URL.RawQuery)
+			}
+		}
+		page := q.Get("page")
 		switch r.URL.Path {
 		case "/repos/acme/alpha/pulls":
-			_, _ = w.Write([]byte(`[
-				{"number":10,"title":"Alpha older","draft":true,"updated_at":"2026-12-15T10:00:00Z","user":{"login":"alice"},"base":{"repo":{"id":1,"html_url":"https://github.com/acme/alpha"}}},
-				{"number":11,"title":"Alpha newest","draft":false,"updated_at":"2026-12-15T12:00:00Z","user":{"login":"bob"},"base":{"repo":{"id":1,"html_url":"https://github.com/acme/alpha"}}}
-			]`))
+			switch page {
+			case "", "1":
+				if q.Get("state") == "all" {
+					w.Header().Set("Link", `<`+srvURL+`/repos/acme/alpha/pulls?state=all&page=2>; rel="next"`)
+				}
+				_, _ = w.Write([]byte(`[
+					{"number":10,"title":"Alpha draft","state":"open","draft":true,"updated_at":"2026-12-15T10:00:00Z","user":{"login":"alice"},"base":{"repo":{"id":1,"html_url":"https://github.com/acme/alpha"}}},
+					{"number":12,"title":"Alpha merged","state":"closed","merged_at":"2026-12-15T11:30:00Z","draft":false,"updated_at":"2026-12-15T12:00:00Z","user":{"login":"bob"},"base":{"repo":{"id":1,"html_url":"https://github.com/acme/alpha"}}}
+				]`))
+			case "2":
+				_, _ = w.Write([]byte(`[
+					{"number":8,"title":"Alpha closed","state":"closed","draft":false,"updated_at":"2026-12-14T10:00:00Z","user":{"login":"dan"},"base":{"repo":{"id":1,"html_url":"https://github.com/acme/alpha"}}}
+				]`))
+			}
 		case "/repos/acme/beta/pulls":
-			_, _ = w.Write([]byte(`[
-				{"number":5,"title":"Beta middle","draft":false,"updated_at":"2026-12-15T11:00:00Z","user":{"login":"carol"},"base":{"repo":{"id":2,"html_url":"https://github.com/acme/beta"}}}
-			]`))
+			switch page {
+			case "", "1":
+				_, _ = w.Write([]byte(`[
+					{"number":11,"title":"Beta open","state":"open","draft":false,"updated_at":"2026-12-15T11:00:00Z","user":{"login":"carol"},"base":{"repo":{"id":2,"html_url":"https://github.com/acme/beta"}}}
+				]`))
+			case "2":
+				_, _ = w.Write([]byte(`[]`))
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+	srvURL = srv.URL
 	t.Cleanup(srv.Close)
 
 	alpha, err := ParseRepo("acme/alpha")
@@ -309,28 +333,48 @@ func TestPollerListRecentSortsAndLimitsWithoutAffectingPollState(t *testing.T) {
 		t.Fatalf("NewPoller: %v", err)
 	}
 
-	// ListRecent returns most recently updated first, capped to limit=2.
-	recent, err := poller.ListRecent(t.Context(), 2)
+	// Page 1 returns all PRs sorted descending by PR number (#12, #11, #10) with hasMore=true.
+	p1, err := poller.ListPage(t.Context(), 1, 2)
 	if err != nil {
-		t.Fatalf("ListRecent error = %v", err)
+		t.Fatalf("ListPage(1) error = %v", err)
 	}
-	if len(recent) != 2 {
-		t.Fatalf("len(recent) = %d, want 2", len(recent))
+	if !p1.HasMore() || p1.NextPage() != 2 {
+		t.Fatalf("page 1 cursor = (hasMore=%v, next=%d), want (true, 2)", p1.HasMore(), p1.NextPage())
 	}
-	if recent[0].String() != "acme/alpha#11" || recent[0].Title() != "Alpha newest" || recent[0].Author() != "bob" || recent[0].Draft() {
-		t.Fatalf("unexpected recent[0]: %+v", recent[0])
+	items := p1.Items()
+	if len(items) != 3 {
+		t.Fatalf("len(page 1) = %d, want 3", len(items))
 	}
-	if recent[1].String() != "acme/beta#5" || recent[1].Title() != "Beta middle" || recent[1].Author() != "carol" {
-		t.Fatalf("unexpected recent[1]: %+v", recent[1])
+	if items[0].String() != "acme/alpha#12" || items[0].State() != PRStateMerged || items[0].Author() != "bob" {
+		t.Fatalf("unexpected items[0]: %+v", items[0])
+	}
+	if items[1].String() != "acme/beta#11" || items[1].State() != PRStateOpen || items[1].Draft() {
+		t.Fatalf("unexpected items[1]: %+v", items[1])
+	}
+	if items[2].String() != "acme/alpha#10" || items[2].State() != PRStateOpen || !items[2].Draft() {
+		t.Fatalf("unexpected items[2]: %+v", items[2])
 	}
 
-	// Calling ListRecent must not mark the poller as baselined; first Poll still baselines silently.
+	// Page 2 returns the remaining closed PR and signals end of list.
+	p2, err := poller.ListPage(t.Context(), p1.NextPage(), 2)
+	if err != nil {
+		t.Fatalf("ListPage(2) error = %v", err)
+	}
+	if p2.HasMore() || p2.NextPage() != 0 {
+		t.Fatalf("page 2 cursor = (hasMore=%v, next=%d), want (false, 0)", p2.HasMore(), p2.NextPage())
+	}
+	p2Items := p2.Items()
+	if len(p2Items) != 1 || p2Items[0].String() != "acme/alpha#8" || p2Items[0].State() != PRStateClosed {
+		t.Fatalf("unexpected page 2 items: %+v", p2Items)
+	}
+
+	// Calling ListPage must not mark the poller as baselined; first Poll still baselines silently.
 	polled, err := poller.Poll(t.Context())
 	if err != nil {
 		t.Fatalf("Poll error = %v", err)
 	}
 	if len(polled) != 0 {
-		t.Fatalf("first Poll after ListRecent emitted %v, want empty baseline", polled)
+		t.Fatalf("first Poll after ListPage emitted %v, want empty baseline", polled)
 	}
 }
 

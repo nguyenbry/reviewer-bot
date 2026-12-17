@@ -73,8 +73,8 @@ type repoState struct {
 // eligible PRs (opened non-draft or transitioned from draft to ready).
 //
 // Poll is not safe for concurrent Poll calls; the loop drives it sequentially.
-// ListRecent reads only immutable config fields and is safe to call
-// concurrently with Poll.
+// ListPage reads only immutable config fields and is safe to call concurrently
+// with Poll.
 type Poller struct {
 	token           string
 	baseURL         *url.URL
@@ -159,22 +159,28 @@ func (p *Poller) Poll(ctx context.Context) ([]PullRequest, error) {
 	return eligible, errors.Join(errs...)
 }
 
-// ListRecent fetches up to limit of the most recently updated open pull
-// requests across all configured repositories without mutating poller baseline
-// or ETag state. Safe to call concurrently with Poll.
-func (p *Poller) ListRecent(ctx context.Context, limit int) ([]Summary, error) {
-	if limit <= 0 {
-		return nil, nil
+// ListPage fetches one 1-based page of all pull requests (open, closed, and
+// merged) sorted descending by PR number across all configured repositories,
+// without mutating poller baseline or ETag state. Safe to call concurrently
+// with Poll.
+func (p *Poller) ListPage(ctx context.Context, page, pageSize int) (Page, error) {
+	if page <= 0 || pageSize <= 0 {
+		return Page{}, nil
 	}
-	pageSize := min(limit, perPage)
+	clampedSize := min(pageSize, perPage)
 
 	var summaries []Summary
 	var errs []error
+	hasMore := false
+
 	for _, repo := range p.configuredRepos {
-		prs, err := p.fetchRecentRepoPRs(ctx, repo, pageSize)
+		prs, repoMore, err := p.fetchRepoPRPage(ctx, repo, page, clampedSize)
 		if err != nil {
 			errs = append(errs, err)
 			continue
+		}
+		if repoMore {
+			hasMore = true
 		}
 		for _, pr := range prs {
 			if pr.Number <= 0 {
@@ -184,28 +190,31 @@ func (p *Poller) ListRecent(ctx context.Context, limit int) ([]Summary, error) {
 			found := PullRequest{repo: enriched, number: pr.Number, title: "", author: ""}.
 				WithTitle(pr.Title).
 				WithAuthor(pr.User.Login)
-			summaries = append(summaries, NewSummary(found, pr.Draft, pr.UpdatedAt))
+			summaries = append(summaries, NewSummaryWithState(found, pr.prState(), pr.Draft, pr.UpdatedAt))
 		}
 	}
 
 	slices.SortFunc(summaries, func(a, b Summary) int {
-		if c := b.updatedAt.Compare(a.updatedAt); c != 0 {
+		if c := cmp.Compare(b.number, a.number); c != 0 {
 			return c
 		}
-		return cmp.Compare(b.number, a.number)
+		return cmp.Compare(a.repo.FullName(), b.repo.FullName())
 	})
-	if len(summaries) > limit {
-		summaries = summaries[:limit]
-	}
 
-	return summaries, errors.Join(errs...)
+	nextPage := 0
+	if hasMore {
+		nextPage = page + 1
+	}
+	return NewPage(summaries, nextPage, hasMore), errors.Join(errs...)
 }
 
 type ghPullRequest struct {
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	Draft     bool      `json:"draft"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Number    int        `json:"number"`
+	Title     string     `json:"title"`
+	State     string     `json:"state"`
+	Draft     bool       `json:"draft"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	MergedAt  *time.Time `json:"merged_at"`
 	User      struct {
 		Login string `json:"login"`
 	} `json:"user"`
@@ -215,6 +224,16 @@ type ghPullRequest struct {
 			HTMLURL string `json:"html_url"`
 		} `json:"repo"`
 	} `json:"base"`
+}
+
+func (pr ghPullRequest) prState() PRState {
+	if pr.MergedAt != nil && !pr.MergedAt.IsZero() {
+		return PRStateMerged
+	}
+	if strings.EqualFold(pr.State, "closed") {
+		return PRStateClosed
+	}
+	return PRStateOpen
 }
 
 type ghErrorBody struct {
@@ -265,18 +284,19 @@ func (p *Poller) pollRepo(ctx context.Context, state *repoState) ([]PullRequest,
 	return eligible, nil
 }
 
-func (p *Poller) fetchRecentRepoPRs(ctx context.Context, repo Repo, pageSize int) ([]ghPullRequest, error) {
+func (p *Poller) fetchRepoPRPage(ctx context.Context, repo Repo, page, pageSize int) ([]ghPullRequest, bool, error) {
 	endpoint := fmt.Sprintf(
-		"%s/repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d",
+		"%s/repos/%s/%s/pulls?state=all&sort=created&direction=desc&per_page=%d&page=%d",
 		p.baseURL.String(),
 		url.PathEscape(repo.Owner()),
 		url.PathEscape(repo.Name()),
 		pageSize,
+		page,
 	)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request for %s: %w", repo.FullName(), err)
+		return nil, false, fmt.Errorf("build request for %s: %w", repo.FullName(), err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+p.token)
@@ -285,21 +305,23 @@ func (p *Poller) fetchRecentRepoPRs(ctx context.Context, repo Repo, pageSize int
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch pulls for %s: %w", repo.FullName(), err)
+		return nil, false, fmt.Errorf("fetch pulls for %s: %w", repo.FullName(), err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		apiErr := decodeAPIError(resp, repo.FullName())
 		_ = resp.Body.Close()
-		return nil, apiErr
+		return nil, false, apiErr
 	}
 
 	var prs []ghPullRequest
 	decodeErr := json.NewDecoder(resp.Body).Decode(&prs)
+	linkHeader := resp.Header.Get("Link")
 	_ = resp.Body.Close()
 	if decodeErr != nil {
-		return nil, fmt.Errorf("decode pulls for %s: %w", repo.FullName(), decodeErr)
+		return nil, false, fmt.Errorf("decode pulls for %s: %w", repo.FullName(), decodeErr)
 	}
-	return prs, nil
+	_, hasNext := parseNextLink(linkHeader)
+	return prs, hasNext, nil
 }
 
 func (p *Poller) fetchOpenPRs(ctx context.Context, repo Repo, etag string) ([]ghPullRequest, string, bool, error) {

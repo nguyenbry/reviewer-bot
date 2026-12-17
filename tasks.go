@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -34,7 +35,10 @@ func (m model) groups() taskGroups {
 		}
 	}
 	slices.SortStableFunc(g.finished, func(a, b loop.Task) int {
-		return b.FinishedAt().Compare(a.FinishedAt())
+		if c := b.FinishedAt().Compare(a.FinishedAt()); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID(), a.ID())
 	})
 	return g
 }
@@ -181,7 +185,9 @@ func (m model) runningCard(t loop.Task, width int, budget *outputBudget) []strin
 		if len(runs) > 1 {
 			row += strings.Repeat(" ", promptGap) + pad(tint(slate400.mix(white, glow), run.Prompt().Name()), promptWidth)
 		}
-		if err := run.Err(); err != nil {
+		if m.hasPendingQuestion(t.ID(), i) {
+			row += "  " + bold(tint(amber, "? waiting for input"))
+		} else if err := run.Err(); err != nil {
 			row += "  " + tint(rose, m.breaking(run))
 		}
 		took := ""

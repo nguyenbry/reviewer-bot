@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -86,6 +85,9 @@ func (m model) layout() layout {
 	if m.lastPollErr != nil {
 		room--
 	}
+	if len(m.questions) > 0 {
+		room--
+	}
 	lower := 0
 	if room >= lowerMinRoom {
 		lower = min(max((room-panelFrameRows)/lowerShare, lowerMinRows), lowerMaxRows)
@@ -113,10 +115,22 @@ func (m model) View() tea.View {
 	case pickerScreen:
 		lines = append(m.header(l, g), m.pickerPanel(l)...)
 		lines = inset(append(lines, m.pickerFooter(l.width)), l.margin)
+	case killScreen:
+		lines = append(m.header(l, g), m.killPanel(l, g)...)
+		lines = inset(append(lines, m.killFooter(l.width, g)), l.margin)
+	case questionScreen:
+		lines = append(m.header(l, g), m.questionPanel(l)...)
+		lines = inset(append(lines, m.questionFooter(l.width)), l.margin)
+	case historyScreen:
+		lines = append(m.header(l, g), m.historyPanel(l, g)...)
+		lines = inset(append(lines, m.historyFooter(l.width, g)), l.margin)
 	case dashboardScreen:
 		lines = m.header(l, g)
 		if m.lastPollErr != nil {
 			lines = append(lines, m.pollErrorBanner(l.width))
+		}
+		if len(m.questions) > 0 {
+			lines = append(lines, m.waitingBanner(l.width))
 		}
 		lines = append(lines, m.tasksPanel(l, g)...)
 		lines = append(lines, m.lowerPanels(l)...)
@@ -126,8 +140,11 @@ func (m model) View() tea.View {
 	v := tea.NewView(strings.Join(lines, "\n"))
 	v.AltScreen = true
 	v.WindowTitle = "reviewer-bot"
-	if n := len(g.running); n > 0 {
-		v.WindowTitle = fmt.Sprintf("● %d running · reviewer-bot", n)
+	switch {
+	case len(m.questions) > 0:
+		v.WindowTitle = fmt.Sprintf("? %d waiting · reviewer-bot", len(m.questions))
+	case len(g.running) > 0:
+		v.WindowTitle = fmt.Sprintf("● %d running · reviewer-bot", len(g.running))
 	}
 	v.ProgressBar = m.progressBar(g)
 	return v
@@ -216,12 +233,18 @@ func (m model) chips(g taskGroups, words bool) string {
 	if len(g.running) > 0 {
 		mark = m.spinner(0)
 	}
-	return strings.Join([]string{
+	const maxHeaderChips = 5
+	items := make([]string, 0, maxHeaderChips)
+	if n := len(m.questions); n > 0 {
+		items = append(items, chip(amber, "?", n, "waiting"))
+	}
+	items = append(items,
 		chip(sky, mark, len(g.running), "running"),
 		chip(amber, "◷", len(g.queued), "queued"),
 		chip(emerald, "✓", len(g.finished)-g.failed, "ok"),
 		chip(rose, "✗", g.failed, "failed"),
-	}, "   ")
+	)
+	return strings.Join(items, "   ")
 }
 
 func (m model) repoLabel() string {
@@ -427,10 +450,23 @@ func (m model) footer(width int, g taskGroups) string {
 		right = tint(sky, m.spinner(0)) + tint(slate400, fmt.Sprintf(" %d active", len(g.running)))
 	}
 
-	keys := []string{keyHelp("q", "quit"), keyHelp("z", "sky"), keyHelp("t", "theme")}
-	if m.loadPRs != nil {
-		keys = slices.Insert(keys, 1, keyHelp("p", "pick PRs"))
+	keys := []string{keyHelp("q", "quit")}
+	if m.answerQuestion != nil && len(m.questions) > 0 {
+		keys = append(keys, onBackground(amber, bold(tint(ink, " i ")))+tint(amber, fmt.Sprintf(" answer (%d)", len(m.questions))))
 	}
+	if m.loadPRPage != nil {
+		keys = append(keys, keyHelp("p", "pick PRs"))
+	}
+	if m.answerQuestion != nil && len(m.questions) == 0 {
+		keys = append(keys, keyHelp("i", "inbox"))
+	}
+	if m.killTasks != nil {
+		keys = append(keys, keyHelp("x", "kill"))
+	}
+	if m.deleteTasks != nil {
+		keys = append(keys, keyHelp("d", "wipe"))
+	}
+	keys = append(keys, keyHelp("z", "sky"), keyHelp("t", "theme"))
 	return spread(m.fitKeys(keys, width-visibleWidth(right)-1), right, width)
 }
 

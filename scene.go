@@ -157,7 +157,7 @@ func (m model) welcome(rows, width int) []string {
 		bold(shimmer("Listening for pull requests", slate400, white, m.seconds())),
 		m.nextCheck(),
 	}
-	if m.loadPRs != nil {
+	if m.loadPRPage != nil {
 		key := tint(m.colors().ring[0].mix(white, bright), "p")
 		greeting = append(greeting, "", tint(slate500, "press ")+bold(key)+tint(slate500, " to pick one yourself"))
 	}

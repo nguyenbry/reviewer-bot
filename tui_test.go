@@ -128,8 +128,14 @@ func newRig(t *testing.T, width, height int) *rig {
 	}
 	ahead := new(time.Duration)
 	r := &rig{t: t, ahead: ahead, m: newModel(modelConfig{
-		loadPRs:    func() tea.Cmd { return func() tea.Msg { return nil } },
-		enqueuePRs: nil,
+		loadPRPage:     func(uint64, int, bool) tea.Cmd { return func() tea.Msg { return nil } },
+		enqueuePRs:     nil,
+		killTasks:      func([]uint64) tea.Cmd { return func() tea.Msg { return nil } },
+		answerQuestion: func(uint64, loop.Answer) tea.Cmd { return func() tea.Msg { return nil } },
+		deleteTasks: func(ids []uint64) tea.Cmd {
+			return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: int64(len(ids)), err: nil} }
+		},
+		initialTasks: nil,
 		shares: []loop.Share{
 			{Model: "gemini-4-neon-xhigh", Weight: 2, Total: 4},
 			{Model: "claude-opus-5-5", Weight: 1, Total: 4},
@@ -219,6 +225,7 @@ func (r *rig) play(prs []trigger.PullRequest, concurrency int, runners []loop.Ru
 		PollInterval:   time.Hour,
 		MaxConcurrency: concurrency,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent:        func(ev loop.Event) { events <- ev },
 	})
 	if err != nil {
@@ -373,8 +380,8 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 		return slices.ContainsFunc(tasks, func(t loop.Task) bool { return len(t.Runs()[0].Output()) == 2 })
 	})
 
-	summaries := make([]trigger.Summary, 0, pickerPRLimit)
-	for _, pr := range testPRs(t, slices.Repeat([]string{long}, pickerPRLimit)...) {
+	summaries := make([]trigger.Summary, 0, pickerSkeletonRows)
+	for _, pr := range testPRs(t, slices.Repeat([]string{long}, pickerSkeletonRows)...) {
 		summaries = append(summaries, trigger.NewSummary(pr.WithTitle(long).WithAuthor("someone-with-a-long-name"), true, time.Now()))
 	}
 	states := map[string]func(r *rig){
@@ -391,12 +398,96 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 		"loading": func(r *rig) { r.press("p") },
 		"picker": func(r *rig) {
 			r.press("p")
-			r.send(prsLoadedMsg{prs: summaries, err: nil})
+			r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 2, true), err: nil})
+		},
+		"picker loading more": func(r *rig) {
+			r.press("p")
+			r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 2, true), err: nil})
+			r.m.picker.cursor = len(summaries) - 1
+			r.send(tea.KeyPressMsg{Code: tea.KeyDown})
 		},
 		"picker in an outage": func(r *rig) {
 			r.send(loop.PollFailedEvent{Err: errSamplePoll})
 			r.press("p")
-			r.send(prsLoadedMsg{prs: nil, err: errSamplePoll})
+			r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.Page{}, err: errSamplePoll})
+		},
+		"history empty": func(r *rig) {
+			r.press("d")
+		},
+		"history populated": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.press("d")
+			r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+		},
+		"history deleting": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.press("d")
+			r.m.history.deleting = true
+		},
+		"history error": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.press("d")
+			r.send(tasksDeletedMsg{ids: []uint64{1}, removed: 0, err: errLongFailure})
+		},
+		"kill empty": func(r *rig) {
+			r.press("x")
+		},
+		"kill running": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.press("x")
+			r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+		},
+		"questions empty": func(r *rig) {
+			r.press("i")
+		},
+		"questions waiting on dashboard": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.send(loop.QuestionAskedEvent{
+				Question: loop.NewQuestion(1, tasks.m.tasks[0].ID(), 0, tasks.m.tasks[0].PR(), "gemini-4-neon-xhigh", "claude.md", loop.PromptRequest{
+					Kind:  loop.InteractionPermission,
+					Title: "Post formal GitHub review",
+					Body:  "gh api repos/acme/app/pulls/101/reviews --method POST --input /tmp/review-payload-with-a-very-long-path.json " + long,
+					Options: []loop.Option{
+						{ID: "allow", Label: "Allow", Description: "allow_once"},
+						{ID: "deny", Label: "Deny", Description: "reject_once"},
+					},
+					AllowFreeText: false,
+				}, r.m.now),
+			})
+		},
+		"questions permission pane": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.send(loop.QuestionAskedEvent{
+				Question: loop.NewQuestion(1, tasks.m.tasks[0].ID(), 0, tasks.m.tasks[0].PR(), "gemini-4-neon-xhigh", "claude.md", loop.PromptRequest{
+					Kind:  loop.InteractionPermission,
+					Title: "Post formal GitHub review",
+					Body:  "gh api repos/acme/app/pulls/101/reviews --method POST --input /tmp/review-payload.json " + long,
+					Options: []loop.Option{
+						{ID: "allow", Label: "Allow", Description: "allow_once"},
+						{ID: "deny", Label: "Deny", Description: "reject_once"},
+					},
+					AllowFreeText: false,
+				}, r.m.now),
+			})
+			r.press("i")
+		},
+		"questions custom typing": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.send(loop.QuestionAskedEvent{
+				Question: loop.NewQuestion(2, tasks.m.tasks[0].ID(), 0, tasks.m.tasks[0].PR(), "claude-opus-5-5", "claude.md", loop.PromptRequest{
+					Kind:  loop.InteractionQuestion,
+					Title: "Clarify review scope",
+					Body:  "Should I include docs contradictions in this pass? " + long,
+					Options: []loop.Option{
+						{ID: "1", Label: "Yes", Description: "Check docs too"},
+						{ID: "2", Label: "No", Description: "Code only"},
+					},
+					AllowFreeText: true,
+				}, r.m.now),
+			})
+			r.press("i")
+			r.press("c")
+			r.m.inbox.input = "Only check migrations and API docs"
 		},
 	}
 	for name, enter := range states {
@@ -766,7 +857,7 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 		t.Fatalf("expected a loading picker, got screen=%v loading=%v", r.m.screen, r.m.picker.loading)
 	}
 
-	update(prsLoadedMsg{prs: summaries, err: nil})
+	update(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 0, false), err: nil})
 	r.skip(drawInTime)
 
 	// Select #103 (space), move down twice to #101, select #101 (space).
@@ -803,5 +894,538 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 
 	if len(queued) != 2 || queued[0].Number() != 103 || queued[1].Number() != 101 {
 		t.Fatalf("queued = %v, want [#103 #101]", queued)
+	}
+}
+
+type pageFetchCall struct {
+	gen      uint64
+	page     int
+	prefetch bool
+}
+
+func makeDescSummaries(t *testing.T, from, to int) []trigger.Summary {
+	t.Helper()
+	repo, err := trigger.ParseRepo("acme/app")
+	if err != nil {
+		t.Fatalf("ParseRepo: %v", err)
+	}
+	now := time.Now()
+	out := make([]trigger.Summary, 0, from-to+1)
+	for num := from; num >= to; num-- {
+		pr, err := trigger.NewPullRequest(repo, num)
+		if err != nil {
+			t.Fatalf("NewPullRequest(%d): %v", num, err)
+		}
+		state := trigger.PRStateOpen
+		if num%3 == 0 {
+			state = trigger.PRStateMerged
+		}
+		out = append(out, trigger.NewSummaryWithState(pr.WithTitle("PR title").WithAuthor("alice"), state, false, now.Add(-time.Hour)))
+	}
+	return out
+}
+
+func TestPickerOptimisticPrefetchCachesAndConsumesNextPageOnDown(t *testing.T) {
+	t.Parallel()
+
+	var calls []pageFetchCall
+	r := newRig(t, 100, 28)
+	r.m.loadPRPage = func(gen uint64, page int, prefetch bool) tea.Cmd {
+		calls = append(calls, pageFetchCall{gen: gen, page: page, prefetch: prefetch})
+		return func() tea.Msg { return nil }
+	}
+
+	r.press("p")
+	if len(calls) != 1 || calls[0].page != 1 || calls[0].prefetch {
+		t.Fatalf("initial fetch calls = %+v, want page 1 non-prefetch", calls)
+	}
+	gen := calls[0].gen
+
+	// Load 100 PRs (#200..#101). Last 3% is indices 97, 98, 99.
+	page1 := trigger.NewPage(makeDescSummaries(t, 200, 101), 2, true)
+	r.send(prPageLoadedMsg{gen: gen, page: 1, prefetch: false, data: page1, err: nil})
+
+	// Move down to index 96: not yet in the last 3% -> no prefetch.
+	for range 96 {
+		r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	if len(calls) != 1 {
+		t.Fatalf("prefetched too early at cursor %d: calls = %+v", r.m.picker.cursor, calls)
+	}
+
+	// Move up from 96 -> 95, then down -> 96 still no prefetch; down -> 97 enters last 3% -> prefetches page 2.
+	r.send(tea.KeyPressMsg{Code: tea.KeyUp})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	if len(calls) != 1 {
+		t.Fatalf("unexpected prefetch at cursor %d: calls = %+v", r.m.picker.cursor, calls)
+	}
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	if r.m.picker.cursor != 97 {
+		t.Fatalf("cursor = %d, want 97", r.m.picker.cursor)
+	}
+	if len(calls) != 2 || calls[1].page != 2 || !calls[1].prefetch {
+		t.Fatalf("calls = %+v, want optimistic prefetch of page 2", calls)
+	}
+
+	// Prefetch completes and is held in temporary cache until the user reaches the bottom.
+	page2 := trigger.NewPage(makeDescSummaries(t, 100, 51), 0, false)
+	r.send(prPageLoadedMsg{gen: gen, page: 2, prefetch: true, data: page2, err: nil})
+	if len(r.m.picker.prs) != 100 || r.m.picker.cachedNext == nil {
+		t.Fatalf("want page 2 cached before bottom (prs=%d, cached=%v)", len(r.m.picker.prs), r.m.picker.cachedNext != nil)
+	}
+
+	// Step down to 98, 99 (last row of page 1) — still no duplicate fetch.
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	if len(calls) != 2 {
+		t.Fatalf("duplicate fetch while cached: calls = %+v", calls)
+	}
+
+	// Pressing down at the last row consumes the cached page immediately with no loading state and advances to #100.
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	if r.m.picker.loadingMore {
+		t.Fatal("expected instant cache consumption without loadingMore")
+	}
+	if len(r.m.picker.prs) != 150 {
+		t.Fatalf("len(prs) = %d, want 150", len(r.m.picker.prs))
+	}
+	if r.m.picker.cursor != 100 || r.m.picker.prs[r.m.picker.cursor].Number() != 100 {
+		t.Fatalf("cursor = %d (PR #%d), want 100 (#100)", r.m.picker.cursor, r.m.picker.prs[r.m.picker.cursor].Number())
+	}
+	if r.m.picker.cachedNext != nil || r.m.picker.hasMore {
+		t.Fatalf("expected cache drained and hasMore=false, got cached=%v hasMore=%v", r.m.picker.cachedNext != nil, r.m.picker.hasMore)
+	}
+}
+
+func TestPickerUpwardMovementDoesNotTriggerPrefetch(t *testing.T) {
+	t.Parallel()
+
+	var calls []pageFetchCall
+	r := newRig(t, 100, 28)
+	r.m.loadPRPage = func(gen uint64, page int, prefetch bool) tea.Cmd {
+		calls = append(calls, pageFetchCall{gen: gen, page: page, prefetch: prefetch})
+		return func() tea.Msg { return nil }
+	}
+
+	r.press("p")
+	gen := calls[0].gen
+	page1 := trigger.NewPage(makeDescSummaries(t, 100, 1), 2, true)
+	r.send(prPageLoadedMsg{gen: gen, page: 1, prefetch: false, data: page1, err: nil})
+
+	// Place cursor at bottom row directly and move UP inside the last 3%: no prefetch should fire.
+	r.m.picker.cursor = 99
+	r.send(tea.KeyPressMsg{Code: tea.KeyUp})
+	r.send(tea.KeyPressMsg{Code: tea.KeyUp})
+	if len(calls) != 1 {
+		t.Fatalf("upward movement inside tail triggered prefetch: calls = %+v", calls)
+	}
+}
+
+func TestPickerAtBottomShowsLoadingUpgradesInflightPrefetchAndRetriesOnError(t *testing.T) {
+	t.Parallel()
+
+	var calls []pageFetchCall
+	r := newRig(t, 100, 28)
+	r.m.loadPRPage = func(gen uint64, page int, prefetch bool) tea.Cmd {
+		calls = append(calls, pageFetchCall{gen: gen, page: page, prefetch: prefetch})
+		return func() tea.Msg { return nil }
+	}
+
+	r.press("p")
+	gen := calls[0].gen
+	// Small 5-item page: prefetchMinTailRows = 2 triggers prefetch at index 3.
+	page1 := trigger.NewPage(makeDescSummaries(t, 10, 6), 2, true)
+	r.send(prPageLoadedMsg{gen: gen, page: 1, prefetch: false, data: page1, err: nil})
+
+	// Move down to index 3 (triggers prefetch of page 2), then 4 (last row), then down again while prefetch is still in flight.
+	for range 5 {
+		r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected in-flight prefetch upgrade without duplicate API call, got calls = %+v", calls)
+	}
+	if !r.m.picker.loadingMore || !r.m.isLively() {
+		t.Fatalf("expected visible loadingMore state and lively spinner, got loadingMore=%v lively=%v", r.m.picker.loadingMore, r.m.isLively())
+	}
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "Loading more pull requests…") {
+		t.Errorf("expected inline loading indicator at bottom:\n%s", view)
+	}
+
+	// If that upgraded prefetch fails, show retry hint and retry explicitly on next down press.
+	r.send(prPageLoadedMsg{gen: gen, page: 2, prefetch: true, data: trigger.Page{}, err: errSamplePoll})
+	if r.m.picker.loadingMore || r.m.picker.moreErr == nil {
+		t.Fatalf("expected moreErr after failure, got loadingMore=%v moreErr=%v", r.m.picker.loadingMore, r.m.picker.moreErr)
+	}
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "↓ to retry") {
+		t.Errorf("expected retry hint after pagination failure:\n%s", view)
+	}
+
+	// Press down again -> fires explicit page 2 request.
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	if len(calls) != 3 || calls[2].page != 2 || calls[2].prefetch {
+		t.Fatalf("retry calls = %+v, want explicit page 2", calls)
+	}
+
+	// Deliver page 2 and verify cursor advances onto the first new row (#5) and MERGED badge renders.
+	page2 := trigger.NewPage(makeDescSummaries(t, 5, 1), 0, false)
+	r.send(prPageLoadedMsg{gen: gen, page: 2, prefetch: false, data: page2, err: nil})
+	if r.m.picker.loadingMore || r.m.picker.moreErr != nil {
+		t.Fatalf("expected clean state after retry, got loadingMore=%v moreErr=%v", r.m.picker.loadingMore, r.m.picker.moreErr)
+	}
+	if len(r.m.picker.prs) != 10 || r.m.picker.cursor != 5 || r.m.picker.prs[5].Number() != 5 {
+		t.Fatalf("after page 2: len=%d cursor=%d num=%d", len(r.m.picker.prs), r.m.picker.cursor, r.m.picker.prs[r.m.picker.cursor].Number())
+	}
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "MERGED") {
+		t.Errorf("expected MERGED badge in picker view:\n%s", view)
+	}
+
+	// Pressing r invalidates the old generation so stale responses are dropped.
+	r.press("r")
+	staleGen := gen
+	r.send(prPageLoadedMsg{gen: staleGen, page: 1, prefetch: false, data: page1, err: nil})
+	if !r.m.picker.loading {
+		t.Fatal("stale response from previous generation should be ignored")
+	}
+}
+
+func TestInitialTasksPopulateReviewsAndModelsOnStartup(t *testing.T) {
+	t.Parallel()
+
+	repo, err := trigger.ParseRepo("acme/app")
+	if err != nil {
+		t.Fatalf("ParseRepo: %v", err)
+	}
+	prs := testPRs(t, "Persisted passing PR", "Persisted failing PR")
+	now := time.Date(2026, time.May, 20, 16, 0, 0, 0, time.UTC)
+	initial := []loop.Task{
+		loop.RestoreTask(10, prs[0], now.Add(-20*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/review.md"), "gemini-4-neon-xhigh", now.Add(-19*time.Minute), now.Add(-18*time.Minute), 12, nil),
+		}),
+		loop.RestoreTask(11, prs[1], now.Add(-10*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/review.md"), "claude-opus-5-5", now.Add(-9*time.Minute), now.Add(-8*time.Minute), 5, errSampleCommand),
+		}),
+	}
+
+	m := newModel(modelConfig{
+		loadPRPage:     nil,
+		enqueuePRs:     nil,
+		killTasks:      func([]uint64) tea.Cmd { return func() tea.Msg { return nil } },
+		answerQuestion: func(uint64, loop.Answer) tea.Cmd { return func() tea.Msg { return nil } },
+		deleteTasks: func(ids []uint64) tea.Cmd {
+			return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: int64(len(ids)), err: nil} }
+		},
+		initialTasks: initial,
+		shares: []loop.Share{
+			{Model: "gemini-4-neon-xhigh", Weight: 2, Total: 4},
+			{Model: "claude-opus-5-5", Weight: 1, Total: 4},
+			{Model: "gpt-6.3-astra", Weight: 1, Total: 4},
+		},
+		repos:        []trigger.Repo{repo},
+		maxConcur:    3,
+		taskTimeout:  30 * time.Second,
+		pollInterval: 30 * time.Second,
+		palette:      palettes[0],
+		clock:        func() time.Time { return now },
+	})
+	m.startedAt = now.Add(-revealTime)
+	m.screenAt = m.startedAt
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m, ok := updated.(model)
+	if !ok {
+		t.Fatalf("expected model, got %T", updated)
+	}
+
+	view := ansi.Strip(m.View().Content)
+	for _, want := range []string{
+		"1 ok",
+		"1 failed",
+		"2 total",
+		"✗ #102  Persisted failing PR",
+		"exit status 2: boom",
+		"✓ #101  Persisted passing PR",
+		"1m00s",
+		"✓ 1  ~1m00s",
+		"✓ 0  ✗ 1",
+		"d  wipe",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("restored dashboard view missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestHistoryPaneMultiSelectAndWipeRows(t *testing.T) {
+	t.Parallel()
+
+	prs := testPRs(t, "Oldest", "Middle", "Newest")
+	now := time.Now()
+	saved := []loop.Task{
+		loop.RestoreTask(1, prs[0], now.Add(-30*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/a.md"), "gemini-4-neon-xhigh", now.Add(-30*time.Minute), now.Add(-29*time.Minute), 4, nil),
+		}),
+		loop.RestoreTask(2, prs[1], now.Add(-20*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/a.md"), "claude-opus-5-5", now.Add(-20*time.Minute), now.Add(-19*time.Minute), 6, errSampleCommand),
+		}),
+		loop.RestoreTask(3, prs[2], now.Add(-10*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/a.md"), "gpt-6.3-astra", now.Add(-10*time.Minute), now.Add(-9*time.Minute), 8, nil),
+		}),
+	}
+
+	r := newRig(t, 120, 34)
+	for _, task := range saved {
+		r.m.taskIndex[task.ID()] = len(r.m.tasks)
+		r.m.tasks = append(r.m.tasks, task)
+	}
+	var deletedBatches [][]uint64
+	r.m.deleteTasks = func(ids []uint64) tea.Cmd {
+		batch := slices.Clone(ids)
+		deletedBatches = append(deletedBatches, batch)
+		return func() tea.Msg {
+			return tasksDeletedMsg{ids: batch, removed: int64(len(batch)), err: nil}
+		}
+	}
+
+	// Open wipe pane ('d'): rows appear newest-first (#103, #102, #101).
+	r.press("d")
+	r.skip(drawInTime)
+	if r.m.screen != historyScreen {
+		t.Fatalf("screen = %v, want historyScreen", r.m.screen)
+	}
+	paneView := strings.Join(r.lines(), "\n")
+	for _, want := range []string{"Wipe Review History", "0 selected · 3 saved", "#103", "Newest", "#102", "#101", "delete this one"} {
+		if !strings.Contains(paneView, want) {
+			t.Errorf("history pane missing %q:\n%s", want, paneView)
+		}
+	}
+
+	// Select #103 (index 0), skip #102, move down to #101 (index 2) and select it.
+	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "2 selected · 3 saved") || !strings.Contains(view, "delete 2") {
+		t.Errorf("expected 2 selected in wipe pane:\n%s", view)
+	}
+
+	// Press enter to delete the 2 selected rows (IDs 3 and 1).
+	cmd := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected deleteTasks cmd on enter")
+	}
+	if !r.m.history.deleting || !r.m.isLively() {
+		t.Fatalf("expected deleting spinner while in flight: deleting=%v lively=%v", r.m.history.deleting, r.m.isLively())
+	}
+	r.send(cmd())
+
+	if len(deletedBatches) != 1 || !slices.Equal(deletedBatches[0], []uint64{3, 1}) {
+		t.Fatalf("deleted batches = %v, want [[3 1]]", deletedBatches)
+	}
+	if len(r.m.tasks) != 1 || r.m.tasks[0].ID() != 2 {
+		t.Fatalf("remaining tasks = %+v, want only ID 2", r.m.tasks)
+	}
+
+	// Deleting failure keeps the remaining row and shows the error cleanly.
+	r.m.deleteTasks = func(ids []uint64) tea.Cmd {
+		return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: 0, err: errSamplePoll} }
+	}
+	failCmd := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	r.send(failCmd())
+	if len(r.m.tasks) != 1 || r.m.history.err == nil {
+		t.Fatalf("expected row preserved and error recorded on failed delete (tasks=%d, err=%v)", len(r.m.tasks), r.m.history.err)
+	}
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "Could not delete reviews") {
+		t.Errorf("expected inline delete error:\n%s", view)
+	}
+
+	// Pressing esc returns to dashboard showing only the kept task and the delete note.
+	r.send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if r.m.screen != dashboardScreen {
+		t.Fatalf("screen = %v, want dashboardScreen after esc", r.m.screen)
+	}
+	dashView := strings.Join(r.lines(), "\n")
+	if !strings.Contains(dashView, "#102") || strings.Contains(dashView, "#103") || strings.Contains(dashView, "#101") {
+		t.Errorf("dashboard should show only kept #102 after wipe:\n%s", dashView)
+	}
+	if !strings.Contains(dashView, "deleted 2 reviews") {
+		t.Errorf("activity feed missing delete note:\n%s", dashView)
+	}
+}
+
+func TestKillPaneMultiSelectKillsSelectedRunningTasks(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 36)
+	r.play(testPRs(t, "First running", "Second running", "Third running"), 3, []loop.Runner{
+		streamingRunner{model: "claude-opus-5-5", lines: []string{"working"}, release: nil},
+	}, func(tasks []loop.Task) bool {
+		if len(tasks) != 3 {
+			return false
+		}
+		for _, task := range tasks {
+			if task.Status() != loop.StatusRunning {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Let them sit quiet so the kill pane shows the quiet indicator too.
+	r.skip(quietAfter + 5*time.Second)
+
+	var killedBatches [][]uint64
+	r.m.killTasks = func(ids []uint64) tea.Cmd {
+		batch := slices.Clone(ids)
+		return func() tea.Msg {
+			killedBatches = append(killedBatches, batch)
+			return nil
+		}
+	}
+
+	// Open kill pane ('x').
+	r.press("x")
+	r.skip(drawInTime)
+	if r.m.screen != killScreen {
+		t.Fatalf("screen = %v, want killScreen", r.m.screen)
+	}
+	paneView := strings.Join(r.lines(), "\n")
+	for _, want := range []string{"Kill Running Tasks", "0 selected · 3 running", "#101", "First running", "#102", "#103", "claude-opus-5-5", "quiet", "kill this one"} {
+		if !strings.Contains(paneView, want) {
+			t.Errorf("kill pane missing %q:\n%s", want, paneView)
+		}
+	}
+
+	// Select #101 (index 0), skip #102, move to #103 (index 2) and select it.
+	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "2 selected · 3 running") || !strings.Contains(view, "kill 2") {
+		t.Errorf("expected 2 selected in kill pane:\n%s", view)
+	}
+
+	// Press enter to kill selected IDs (tasks[0] and tasks[2]) and return to dashboard.
+	cmd := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if r.m.screen != dashboardScreen {
+		t.Fatalf("screen = %v, want dashboardScreen after enter", r.m.screen)
+	}
+	if cmd == nil {
+		t.Fatal("expected killTasks cmd on enter")
+	}
+	cmd()
+
+	wantIDs := []uint64{r.m.tasks[0].ID(), r.m.tasks[2].ID()}
+	if len(killedBatches) != 1 || !slices.Equal(killedBatches[0], wantIDs) {
+		t.Fatalf("killed batches = %v, want [%v]", killedBatches, wantIDs)
+	}
+	r.skip(drawInTime)
+	if feed := strings.Join(r.panel("Activity"), "\n"); !strings.Contains(feed, "killing 2 running tasks") {
+		t.Errorf("activity feed missing kill note:\n%s", feed)
+	}
+
+	// Opening again and pressing enter with nothing checked kills just the highlighted task (#101).
+	r.press("x")
+	singleCmd := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if singleCmd == nil {
+		t.Fatal("expected killTasks cmd for highlighted task")
+	}
+	singleCmd()
+	if len(killedBatches) != 2 || !slices.Equal(killedBatches[1], []uint64{r.m.tasks[0].ID()}) {
+		t.Fatalf("single kill batch = %v, want [%d]", killedBatches[1], r.m.tasks[0].ID())
+	}
+}
+
+func TestQuestionInboxShowsBannerAndSubmitsPermissionAndCustomAnswers(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 36)
+	prs := testPRs(t, "Fix cache credentials", "Refactor auth")
+
+	type delivered struct {
+		id  uint64
+		ans loop.Answer
+	}
+	var sent []delivered
+	r.m.answerQuestion = func(id uint64, ans loop.Answer) tea.Cmd {
+		return func() tea.Msg {
+			sent = append(sent, delivered{id: id, ans: ans})
+			return nil
+		}
+	}
+
+	r.send(loop.QuestionAskedEvent{
+		Question: loop.NewQuestion(10, 1, 0, prs[0], "gemini-4-neon-xhigh", "claude.md", loop.PromptRequest{
+			Kind:  loop.InteractionPermission,
+			Title: "Post formal GitHub review",
+			Body:  "gh api repos/acme/app/pulls/101/reviews --method POST",
+			Options: []loop.Option{
+				{ID: "allow", Label: "Allow", Description: "allow_once"},
+				{ID: "deny", Label: "Deny", Description: "reject_once"},
+			},
+			AllowFreeText: false,
+		}, r.m.now),
+	})
+	r.send(loop.QuestionAskedEvent{
+		Question: loop.NewQuestion(11, 2, 0, prs[1], "claude-opus-5-5", "claude.md", loop.PromptRequest{
+			Kind:  loop.InteractionQuestion,
+			Title: "Choose review mode",
+			Body:  "Should I also check migration scripts?",
+			Options: []loop.Option{
+				{ID: "1", Label: "Yes", Description: ""},
+				{ID: "2", Label: "No", Description: ""},
+			},
+			AllowFreeText: true,
+		}, r.m.now),
+	})
+
+	// Dashboard surfaces waiting chip, banner, footer badge, and window title.
+	dash := strings.Join(r.lines(), "\n")
+	for _, want := range []string{"? 2 waiting", "2 bots waiting — #101 · Post formal GitHub review", "answer (2)"} {
+		if !strings.Contains(dash, want) {
+			t.Errorf("dashboard missing %q:\n%s", want, dash)
+		}
+	}
+	if title := r.m.View().WindowTitle; title != "? 2 waiting · reviewer-bot" {
+		t.Errorf("window title = %q, want waiting title", title)
+	}
+
+	// Press 'i' to open Bot Questions inbox.
+	r.press("i")
+	r.skip(drawInTime)
+	if r.m.screen != questionScreen {
+		t.Fatalf("screen = %v, want questionScreen", r.m.screen)
+	}
+	inbox := strings.Join(r.lines(), "\n")
+	for _, want := range []string{"Bot Questions", "1 of 2 waiting", "PERMISSION", "gh api repos/acme/app/pulls/101/reviews --method POST", "[1] Allow", "[2] Deny"} {
+		if !strings.Contains(inbox, want) {
+			t.Errorf("question inbox missing %q:\n%s", want, inbox)
+		}
+	}
+
+	// Press 'y' to quick-approve the permission request -> advances straight to question #11.
+	cmd1 := r.press("y")
+	if cmd1 == nil {
+		t.Fatal("expected answerQuestion cmd on 'y'")
+	}
+	cmd1()
+	if r.m.screen != questionScreen || len(r.m.questions) != 1 || r.m.questions[0].ID() != 11 {
+		t.Fatalf("after first answer: screen=%v remaining=%d", r.m.screen, len(r.m.questions))
+	}
+
+	// Press 'c' to type a custom free-text reply, type "Only SQL", hit enter -> returns to dashboard.
+	r.press("c")
+	for _, ch := range "Only SQL" {
+		r.send(tea.KeyPressMsg{Code: ch, Text: string(ch)})
+	}
+	cmd2 := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd2 == nil {
+		t.Fatal("expected answerQuestion cmd on custom enter")
+	}
+	cmd2()
+	if r.m.screen != dashboardScreen || len(r.m.questions) != 0 {
+		t.Fatalf("after answering all questions: screen=%v remaining=%d", r.m.screen, len(r.m.questions))
+	}
+
+	if len(sent) != 2 || sent[0].id != 10 || sent[0].ans.OptionID != "allow" || sent[1].id != 11 || sent[1].ans.Text != "Only SQL" {
+		t.Fatalf("delivered answers = %+v, want [10:allow, 11:Only SQL]", sent)
 	}
 }

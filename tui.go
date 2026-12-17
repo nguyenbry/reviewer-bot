@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -36,19 +37,26 @@ type screen int
 const (
 	dashboardScreen screen = iota
 	pickerScreen
+	killScreen
+	questionScreen
+	historyScreen
 	skyScreen
 )
 
 type modelConfig struct {
-	loadPRs      func() tea.Cmd
-	enqueuePRs   func(prs []trigger.PullRequest) tea.Cmd
-	shares       []loop.Share
-	repos        []trigger.Repo
-	maxConcur    int
-	taskTimeout  time.Duration
-	pollInterval time.Duration
-	palette      palette
-	clock        func() time.Time
+	loadPRPage     func(gen uint64, page int, prefetch bool) tea.Cmd
+	enqueuePRs     func(prs []trigger.PullRequest) tea.Cmd
+	killTasks      func(ids []uint64) tea.Cmd
+	answerQuestion func(id uint64, ans loop.Answer) tea.Cmd
+	deleteTasks    func(ids []uint64) tea.Cmd
+	initialTasks   []loop.Task
+	shares         []loop.Share
+	repos          []trigger.Repo
+	maxConcur      int
+	taskTimeout    time.Duration
+	pollInterval   time.Duration
+	palette        palette
+	clock          func() time.Time
 }
 
 type model struct {
@@ -56,6 +64,7 @@ type model struct {
 
 	tasks       []loop.Task
 	taskIndex   map[uint64]int
+	questions   []loop.Question
 	beats       map[runRef][]beat
 	notes       []note
 	lastPollAt  time.Time
@@ -63,6 +72,9 @@ type model struct {
 	screen      screen
 	screenAt    time.Time // when it came up
 	picker      prPicker
+	killer      killPane
+	inbox       questionPane
+	history     historyPane
 	lastPalette palette // the one palette is fading in from
 	paletteAt   time.Time
 	night       rgb
@@ -74,10 +86,16 @@ type model struct {
 
 func newModel(cfg modelConfig) model {
 	now := cfg.clock()
+	tasks := slices.Clone(cfg.initialTasks)
+	index := make(map[uint64]int, len(tasks))
+	for i, t := range tasks {
+		index[t.ID()] = i
+	}
 	return model{
 		modelConfig: cfg,
-		tasks:       nil,
-		taskIndex:   make(map[uint64]int),
+		tasks:       tasks,
+		taskIndex:   index,
+		questions:   nil,
 		beats:       make(map[runRef][]beat),
 		notes:       nil,
 		lastPollAt:  time.Time{},
@@ -85,6 +103,9 @@ func newModel(cfg modelConfig) model {
 		screen:      dashboardScreen,
 		screenAt:    now,
 		picker:      newPRPicker(),
+		killer:      newKillPane(),
+		inbox:       newQuestionPane(),
+		history:     newHistoryPane(),
 		lastPalette: cfg.palette,
 		paletteAt:   time.Time{},
 		night:       ink,
@@ -109,7 +130,10 @@ func (m model) tick() tea.Cmd {
 
 func (m model) isLively() bool {
 	if m.progress(m.startedAt, revealTime) < 1 || m.progress(m.screenAt, drawInTime) < 1 ||
-		m.progress(m.paletteAt, themeFade) < 1 || (m.screen == pickerScreen && m.picker.loading) {
+		m.progress(m.paletteAt, themeFade) < 1 ||
+		len(m.questions) > 0 ||
+		(m.screen == pickerScreen && m.picker.isBusy()) ||
+		(m.screen == historyScreen && m.history.deleting) {
 		return true
 	}
 	for _, t := range m.tasks {
@@ -170,15 +194,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		return m, m.tick()
 
-	case prsLoadedMsg:
-		m.picker.finishLoading(msg.prs, msg.err)
-		if msg.err != nil {
+	case prPageLoadedMsg:
+		wasExplicit := !msg.prefetch || m.picker.loadingMore
+		m.picker.finishPage(msg)
+		if msg.err != nil && wasExplicit && msg.gen == m.picker.gen {
 			m.warn("could not list pull requests", msg.err)
 		}
 		return m, nil
 
+	case tasksDeletedMsg:
+		m.finishDeleteTasks(msg)
+		return m, nil
+
+	case historySaveFailedMsg:
+		m.warn(fmt.Sprintf("could not save review #%d", msg.taskID), msg.err)
+		return m, nil
+
 	case loop.TaskUpdatedEvent:
 		m.recordTask(msg.Task)
+		return m, nil
+
+	case loop.QuestionAskedEvent:
+		m.questions = append(m.questions, msg.Question)
+		m.note("?", amber, m.prRef(msg.Question.PR(), amber)+tint(slate200, " needs input  ")+tint(slate400, oneLine(msg.Question.Title())))
+		return m, nil
+
+	case loop.QuestionResolvedEvent:
+		m.removeQuestion(msg.ID)
 		return m, nil
 
 	case loop.TaskSkippedEvent:
@@ -217,6 +259,12 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.screen {
 	case pickerScreen:
 		return m.handlePickerKey(key)
+	case killScreen:
+		return m.handleKillKey(key)
+	case questionScreen:
+		return m.handleQuestionKey(msg)
+	case historyScreen:
+		return m.handleHistoryKey(key)
 	case skyScreen:
 		return m.handleSkyKey(key)
 	case dashboardScreen:
@@ -227,6 +275,12 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "p":
 		return m.openPicker()
+	case "i":
+		return m.openQuestions()
+	case "x":
+		return m.openKill()
+	case "d":
+		return m.openHistory()
 	case "t":
 		m.nextPalette()
 	case "z":
@@ -265,14 +319,14 @@ func (m *model) nextPalette() {
 }
 
 func (m model) openPicker() (tea.Model, tea.Cmd) {
-	if m.loadPRs == nil {
+	if m.loadPRPage == nil {
 		return m, nil
 	}
 	if m.screen != pickerScreen {
 		m.show(pickerScreen)
 	}
-	m.picker.startLoading()
-	return m, m.loadPRs()
+	gen := m.picker.startLoading()
+	return m, m.loadPRPage(gen, 1, false)
 }
 
 func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
@@ -282,10 +336,19 @@ func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 		m.show(dashboardScreen)
 		return m, nil
 	case "up", "k":
-		m.picker.move(-1)
+		m.picker.moveUp()
 		return m, nil
 	case "down", "j":
-		m.picker.move(1)
+		needPage, needPrefetch := m.picker.moveDown()
+		if m.loadPRPage == nil {
+			return m, nil
+		}
+		if needPage > 0 {
+			return m, m.loadPRPage(m.picker.gen, needPage, false)
+		}
+		if needPrefetch > 0 {
+			return m, m.loadPRPage(m.picker.gen, needPrefetch, true)
+		}
 		return m, nil
 	case " ", "space":
 		m.picker.toggleCurrent()
@@ -294,7 +357,7 @@ func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 		m.picker.toggleAll()
 		return m, nil
 	case "r":
-		if m.picker.loading || m.loadPRs == nil {
+		if m.picker.loading || m.loadPRPage == nil {
 			return m, nil
 		}
 		return m.openPicker()
@@ -311,6 +374,157 @@ func (m model) handlePickerKey(key string) (tea.Model, tea.Cmd) {
 		return m, m.enqueuePRs(chosen)
 	}
 	return m, nil
+}
+
+func (m model) openQuestions() (tea.Model, tea.Cmd) {
+	if m.answerQuestion == nil {
+		return m, nil
+	}
+	m.inbox.open(len(m.questions))
+	m.show(questionScreen)
+	return m, nil
+}
+
+func (m model) openKill() (tea.Model, tea.Cmd) {
+	if m.killTasks == nil {
+		return m, nil
+	}
+	m.killer.open()
+	m.show(killScreen)
+	return m, nil
+}
+
+func (m model) handleKillKey(key string) (tea.Model, tea.Cmd) {
+	items := m.groups().running
+	switch key {
+	case "esc", "q":
+		m.killer.reset()
+		m.show(dashboardScreen)
+		return m, nil
+	case "up", "k":
+		m.killer.moveUp(len(items))
+		return m, nil
+	case "down", "j":
+		m.killer.moveDown(len(items))
+		return m, nil
+	case " ", "space":
+		m.killer.toggleCurrent(items)
+		return m, nil
+	case "a":
+		m.killer.toggleAll(items)
+		return m, nil
+	case "enter", "x", "backspace", "delete":
+		chosen := m.killer.chosenTasks(items)
+		m.killer.reset()
+		m.show(dashboardScreen)
+		if len(chosen) == 0 || m.killTasks == nil {
+			return m, nil
+		}
+		ids := make([]uint64, 0, len(chosen))
+		for _, t := range chosen {
+			ids = append(ids, t.ID())
+		}
+		if len(chosen) == 1 {
+			m.note("●", rose, tint(slate200, "killing ")+m.prRef(chosen[0].PR(), slate200))
+		} else {
+			m.note("●", rose, tint(slate200, fmt.Sprintf("killing %d running tasks", len(chosen))))
+		}
+		return m, m.killTasks(ids)
+	}
+	return m, nil
+}
+
+func (m model) openHistory() (tea.Model, tea.Cmd) {
+	if m.deleteTasks == nil {
+		return m, nil
+	}
+	m.history.open()
+	m.show(historyScreen)
+	return m, nil
+}
+
+func (m model) handleHistoryKey(key string) (tea.Model, tea.Cmd) {
+	items := m.groups().finished
+	switch key {
+	case "esc", "q":
+		if m.history.deleting {
+			return m, nil
+		}
+		m.history.reset()
+		m.show(dashboardScreen)
+		return m, nil
+	case "up", "k":
+		m.history.moveUp(len(items))
+		return m, nil
+	case "down", "j":
+		m.history.moveDown(len(items))
+		return m, nil
+	case " ", "space":
+		if m.history.deleting {
+			return m, nil
+		}
+		m.history.toggleCurrent(items)
+		return m, nil
+	case "a":
+		if m.history.deleting {
+			return m, nil
+		}
+		m.history.toggleAll(items)
+		return m, nil
+	case "enter", "x", "backspace", "delete":
+		if m.history.deleting || len(items) == 0 || m.deleteTasks == nil {
+			return m, nil
+		}
+		ids := m.history.chosenIDs(items)
+		if len(ids) == 0 {
+			return m, nil
+		}
+		m.history.deleting = true
+		m.history.err = nil
+		return m, m.deleteTasks(ids)
+	}
+	return m, nil
+}
+
+func (m *model) finishDeleteTasks(msg tasksDeletedMsg) {
+	m.history.deleting = false
+	if msg.err != nil {
+		m.history.err = msg.err
+		m.warn("could not delete reviews", msg.err)
+		return
+	}
+	m.history.err = nil
+
+	drop := make(map[uint64]struct{}, len(msg.ids))
+	for _, id := range msg.ids {
+		drop[id] = struct{}{}
+	}
+	kept := make([]loop.Task, 0, len(m.tasks))
+	index := make(map[uint64]int, len(m.tasks))
+	removed := 0
+	for _, t := range m.tasks {
+		if _, ok := drop[t.ID()]; ok {
+			removed++
+			continue
+		}
+		index[t.ID()] = len(kept)
+		kept = append(kept, t)
+	}
+	m.tasks = kept
+	m.taskIndex = index
+	for ref := range m.beats {
+		if _, ok := drop[ref.task]; ok {
+			delete(m.beats, ref)
+		}
+	}
+	m.history.prune(m.groups().finished)
+	if removed > 0 {
+		noun := "reviews"
+		if removed == 1 {
+			noun = "review"
+		}
+		m.note("●", rose, tint(slate200, fmt.Sprintf("deleted %d %s", removed, noun)))
+	}
 }
 
 func (m *model) recordTask(t loop.Task) {

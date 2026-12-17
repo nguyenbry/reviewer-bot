@@ -149,6 +149,7 @@ func TestLoopWithRouterAssignsModelPerTask(t *testing.T) {
 		PollInterval:   time.Hour,
 		MaxConcurrency: 3,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			u, ok := ev.(TaskUpdatedEvent)
 			if !ok || u.Task.Status() != StatusSuccess {

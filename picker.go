@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,76 +13,268 @@ import (
 )
 
 const (
-	pickerPRLimit  = 20
-	pickerAgeWidth = 3
-	hoursPerDay    = 24
+	pickerPageSize      = 50
+	pickerAgeWidth      = 3
+	hoursPerDay         = 24
+	prefetchTailPercent = 3
+	prefetchPercentBase = 100
+	prefetchMinTailRows = 2
+	pickerSkeletonRows  = 20
 )
 
-type prsLoadedMsg struct {
-	prs []trigger.Summary
-	err error
+type prPageLoadedMsg struct {
+	gen      uint64
+	page     int
+	prefetch bool
+	data     trigger.Page
+	err      error
 }
 
 type prPicker struct {
-	loading  bool
-	prs      []trigger.Summary
-	err      error
-	cursor   int
-	scroll   int
-	selected map[string]struct{}
+	gen         uint64
+	loading     bool
+	loadingMore bool
+	prefetching bool
+	prs         []trigger.Summary
+	seen        map[string]struct{}
+	nextPage    int
+	hasMore     bool
+	cachedNext  *trigger.Page
+	err         error
+	moreErr     error
+	cursor      int
+	scroll      int
+	movedDown   bool
+	advanceOn   bool
+	selected    map[string]struct{}
 }
 
 func newPRPicker() prPicker {
 	return prPicker{
-		loading:  false,
-		prs:      nil,
-		err:      nil,
-		cursor:   0,
-		scroll:   0,
-		selected: make(map[string]struct{}),
+		gen:         0,
+		loading:     false,
+		loadingMore: false,
+		prefetching: false,
+		prs:         nil,
+		seen:        make(map[string]struct{}),
+		nextPage:    1,
+		hasMore:     false,
+		cachedNext:  nil,
+		err:         nil,
+		moreErr:     nil,
+		cursor:      0,
+		scroll:      0,
+		movedDown:   false,
+		advanceOn:   false,
+		selected:    make(map[string]struct{}),
 	}
 }
 
-func (p *prPicker) startLoading() {
+func (p *prPicker) startLoading() uint64 {
+	p.gen++
 	p.loading = true
+	p.loadingMore = false
+	p.prefetching = false
+	p.prs = nil
+	clear(p.seen)
+	p.nextPage = 1
+	p.hasMore = false
+	p.cachedNext = nil
 	p.err = nil
+	p.moreErr = nil
 	p.cursor = 0
 	p.scroll = 0
+	p.movedDown = false
+	p.advanceOn = false
 	clear(p.selected)
+	return p.gen
 }
 
-func (p *prPicker) finishLoading(prs []trigger.Summary, err error) {
-	p.loading = false
-	p.prs = prs
-	p.err = err
-	if p.cursor >= len(prs) {
-		p.cursor = max(0, len(prs)-1)
+// finishPage applies an arriving page response (initial, explicit next-page, or
+// optimistic prefetch). Stale responses from an earlier picker session are
+// ignored.
+func (p *prPicker) finishPage(msg prPageLoadedMsg) {
+	if msg.gen != p.gen {
+		return
 	}
-	p.scroll = 0
 
-	present := make(map[string]struct{}, len(prs))
-	for _, pr := range prs {
-		present[pr.IdempotencyKey()] = struct{}{}
+	if msg.prefetch {
+		p.prefetching = false
+		if msg.err != nil {
+			// Prefetch failures stay quiet; moving to the bottom will retry explicitly.
+			if p.loadingMore {
+				p.loadingMore = false
+				p.advanceOn = false
+				p.moreErr = msg.err
+			}
+			return
+		}
+		if p.loadingMore {
+			p.loadingMore = false
+			p.moreErr = nil
+			p.appendPage(msg.data)
+			return
+		}
+		pageCopy := msg.data
+		p.cachedNext = &pageCopy
+		return
 	}
+
+	if msg.page == 1 {
+		p.loading = false
+		p.err = msg.err
+		p.moreErr = nil
+		p.cachedNext = nil
+		p.prs = nil
+		clear(p.seen)
+		if msg.err == nil {
+			p.appendPage(msg.data)
+		}
+		p.cursor = 0
+		p.scroll = 0
+		p.advanceOn = false
+		p.pruneSelection()
+		return
+	}
+
+	p.loadingMore = false
+	if msg.err != nil {
+		p.moreErr = msg.err
+		p.advanceOn = false
+		return
+	}
+	p.moreErr = nil
+	p.appendPage(msg.data)
+}
+
+func (p *prPicker) appendPage(page trigger.Page) {
+	prevLen := len(p.prs)
+	var added []trigger.Summary
+	for _, s := range page.Items() {
+		key := s.IdempotencyKey()
+		if _, dup := p.seen[key]; dup {
+			continue
+		}
+		p.seen[key] = struct{}{}
+		added = append(added, s)
+	}
+	slices.SortFunc(added, func(a, b trigger.Summary) int {
+		if c := cmp.Compare(b.Number(), a.Number()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Repo().FullName(), b.Repo().FullName())
+	})
+	p.prs = append(p.prs, added...)
+	p.hasMore = page.HasMore()
+	p.nextPage = page.NextPage()
+	if p.advanceOn {
+		p.advanceOn = false
+		if len(p.prs) > prevLen && p.cursor < len(p.prs)-1 {
+			p.cursor++
+		}
+	}
+	if p.cursor >= len(p.prs) {
+		p.cursor = max(0, len(p.prs)-1)
+	}
+}
+
+func (p *prPicker) pruneSelection() {
 	for key := range p.selected {
-		if _, ok := present[key]; !ok {
+		if _, ok := p.seen[key]; !ok {
 			delete(p.selected, key)
 		}
 	}
 }
 
-// reset clears the picker for the next time it opens.
+// reset clears the picker and invalidates any in-flight fetches for the next
+// time it opens.
 func (p *prPicker) reset() {
+	p.gen++
 	p.loading = false
+	p.loadingMore = false
+	p.prefetching = false
+	p.cachedNext = nil
 	p.err = nil
+	p.moreErr = nil
+	p.movedDown = false
+	p.advanceOn = false
 	clear(p.selected)
 }
 
-func (p *prPicker) move(delta int) {
+// moveUp moves the cursor up by one row and clears downward prefetch momentum.
+func (p *prPicker) moveUp() {
+	p.movedDown = false
 	if len(p.prs) == 0 {
 		return
 	}
-	p.cursor = min(max(0, p.cursor+delta), len(p.prs)-1)
+	p.cursor = max(0, p.cursor-1)
+}
+
+// moveDown moves the cursor down by one row. When already on the last loaded
+// row and another page is available, it consumes the prefetched page
+// synchronously if ready or reports that a live page fetch is required.
+func (p *prPicker) moveDown() (needPage int, needPrefetch int) {
+	p.movedDown = true
+	if len(p.prs) == 0 || p.loading {
+		return 0, 0
+	}
+
+	if p.cursor < len(p.prs)-1 {
+		p.cursor++
+		if p.shouldPrefetch() {
+			p.prefetching = true
+			return 0, p.nextPage
+		}
+		return 0, 0
+	}
+
+	// Already on the last loaded row.
+	if !p.hasMore {
+		return 0, 0
+	}
+	if p.cachedNext != nil {
+		cached := *p.cachedNext
+		p.cachedNext = nil
+		p.advanceOn = true
+		p.moreErr = nil
+		p.appendPage(cached)
+		if p.shouldPrefetch() {
+			p.prefetching = true
+			return 0, p.nextPage
+		}
+		return 0, 0
+	}
+	if p.loadingMore {
+		return 0, 0
+	}
+	p.loadingMore = true
+	p.moreErr = nil
+	p.advanceOn = true
+	if p.prefetching {
+		// Upgrade the already in-flight prefetch into a visible loading state;
+		// when it lands, finishPage will append immediately and advance cursor.
+		return 0, 0
+	}
+	return p.nextPage, 0
+}
+
+// shouldPrefetch reports whether the cursor is moving downward inside the final
+// 3% of loaded rows (at least 2 rows from the bottom) with another page
+// available and no fetch/cache already active.
+func (p *prPicker) shouldPrefetch() bool {
+	if !p.movedDown || !p.hasMore || p.loading || p.loadingMore || p.prefetching || p.cachedNext != nil {
+		return false
+	}
+	n := len(p.prs)
+	if n == 0 || p.nextPage <= 0 {
+		return false
+	}
+	tail := max(prefetchMinTailRows, int(math.Ceil(float64(n*prefetchTailPercent)/float64(prefetchPercentBase))))
+	return p.cursor >= n-tail
+}
+
+func (p *prPicker) isBusy() bool {
+	return p.loading || p.loadingMore
 }
 
 func (p *prPicker) toggleCurrent() {
@@ -130,18 +324,30 @@ func (p *prPicker) chosenPRs() []trigger.PullRequest {
 	return chosen
 }
 
+func (p *prPicker) hasStatusRow() bool {
+	return p.loadingMore || p.moreErr != nil
+}
+
 func (p *prPicker) syncScroll(visibleRows int) {
-	if visibleRows <= 0 || len(p.prs) <= visibleRows {
+	total := len(p.prs)
+	if p.hasStatusRow() {
+		total++
+	}
+	if visibleRows <= 0 || total <= visibleRows {
 		p.scroll = 0
 		return
 	}
 	if p.cursor < p.scroll {
 		p.scroll = p.cursor
 	}
-	if p.cursor >= p.scroll+visibleRows {
-		p.scroll = p.cursor - visibleRows + 1
+	focusBottom := p.cursor
+	if p.hasStatusRow() && p.cursor == len(p.prs)-1 {
+		focusBottom = len(p.prs)
 	}
-	maxScroll := len(p.prs) - visibleRows
+	if focusBottom >= p.scroll+visibleRows {
+		p.scroll = focusBottom - visibleRows + 1
+	}
+	maxScroll := total - visibleRows
 	if p.scroll > maxScroll {
 		p.scroll = maxScroll
 	}
@@ -155,12 +361,23 @@ func (m model) pickerPanel(l layout) []string {
 	if m.lastPollErr != nil {
 		rows++
 	}
+	if len(m.questions) > 0 {
+		rows++
+	}
 
 	hint := ""
-	if m.picker.loading {
+	switch {
+	case m.picker.loading:
 		hint = "asking GitHub…"
-	} else if n := len(m.picker.prs); n > 0 {
-		hint = fmt.Sprintf("%d selected · %d open", m.picker.selectedCount(), n)
+	case len(m.picker.prs) > 0:
+		more := ""
+		if m.picker.hasMore {
+			more = "+"
+		}
+		hint = fmt.Sprintf("%d selected · %d%s PRs", m.picker.selectedCount(), len(m.picker.prs), more)
+		if m.picker.loadingMore {
+			hint += " · loading more…"
+		}
 	}
 	picker := m.picker
 	picker.syncScroll(rows)
@@ -182,7 +399,7 @@ func (m model) pickerLines(p prPicker, rows, width int) []string {
 		}
 	}
 	if len(p.prs) == 0 {
-		return []string{"", tint(slate500, "No open pull requests found in the watched repositories.")}
+		return []string{"", tint(slate500, "No pull requests found in the watched repositories.")}
 	}
 
 	activeKeys := m.activeTaskKeys()
@@ -192,14 +409,24 @@ func (m model) pickerLines(p prPicker, rows, width int) []string {
 		cols.author = max(cols.author, visibleWidth(author(pr.Author(), 0)))
 	}
 	end := min(len(p.prs), p.scroll+rows)
-	lines := make([]string, 0, end-p.scroll)
+	lines := make([]string, 0, rows)
 	for i := p.scroll; i < end; i++ {
 		key := p.prs[i].IdempotencyKey()
 		_, checked := p.selected[key]
 		_, active := activeKeys[key]
 		lines = append(lines, m.pickerRow(p.prs[i], i == p.cursor, checked, active, cols, width))
 	}
+	if p.hasStatusRow() && len(lines) < rows {
+		lines = append(lines, m.pickerTailStatus(p, width))
+	}
 	return lines
+}
+
+func (m model) pickerTailStatus(p prPicker, width int) string {
+	if p.loadingMore {
+		return fit("  "+tint(sky, m.spinner(0))+" "+tint(slate400, "Loading more pull requests…"), width)
+	}
+	return fit("  "+tint(rose, "▲ Could not load more PRs: "+errorText(p.moreErr))+"  "+tint(slate500, "(↓ to retry)"), width)
 }
 
 // pickerSkeleton stands in for the list while it loads: bars shaped like rows,
@@ -214,12 +441,13 @@ func (m model) pickerSkeleton(rows, width int) []string {
 		speed     = 60.0
 		reach     = 14.0
 	)
+	count := min(rows, pickerSkeletonRows)
 	sweep := math.Mod(m.seconds()*speed, float64(width)+float64(rows)*slant)
-	lines := make([]string, 0, rows)
-	for y := range min(rows, pickerPRLimit) {
+	lines := make([]string, 0, count)
+	for y := range count {
 		title := minTitle + (y*stagger*stagger)%titleVary
 		row := "  ○  " + strings.Repeat("▆", refBar) + "  " + strings.Repeat("▆", title)
-		fade := float64(y) / float64(min(rows, pickerPRLimit))
+		fade := float64(y) / float64(count)
 		lines = append(lines, paint(fit(row, width), func(x int) rgb {
 			lit := bump(float64(x)+float64(y)*slant, sweep, reach)
 			return slate800.mix(slate600, lit).mix(m.night, fade)
@@ -261,8 +489,15 @@ func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, cols 
 	if active {
 		tags = append(tags, tint(sky, m.spinner(0)+" REVIEWING"))
 	}
-	if s.Draft() {
-		tags = append(tags, tint(amber, "DRAFT"))
+	switch s.State() {
+	case trigger.PRStateMerged:
+		tags = append(tags, tint(purple, "MERGED"))
+	case trigger.PRStateClosed:
+		tags = append(tags, tint(rose, "CLOSED"))
+	case trigger.PRStateOpen:
+		if s.Draft() {
+			tags = append(tags, tint(amber, "DRAFT"))
+		}
 	}
 	if cols.author > 0 {
 		tags = append(tags, pad(author(s.Author(), 0), cols.author))
@@ -294,7 +529,11 @@ func (m model) pickerFooter(width int) string {
 
 	position := ""
 	if n := len(m.picker.prs); n > 0 && !m.picker.loading {
-		position = tint(slate500, fmt.Sprintf("%d/%d", m.picker.cursor+1, n))
+		more := ""
+		if m.picker.hasMore {
+			more = "+"
+		}
+		position = tint(slate500, fmt.Sprintf("%d/%d%s", m.picker.cursor+1, n, more))
 	}
 	return spread(keys, position, width)
 }

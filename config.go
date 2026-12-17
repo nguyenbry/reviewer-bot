@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +18,15 @@ const (
 )
 
 var (
-	errMissingEnvVar     = errors.New("required environment variable is missing")
-	errInvalidEnvInt     = errors.New("must be a positive integer")
-	errInvalidWeightEnv  = errors.New("must be a non-negative integer")
-	errAllModelsDisabled = errors.New("at least one model weight must be positive")
+	errMissingEnvVar      = errors.New("required environment variable is missing")
+	errInvalidEnvInt      = errors.New("must be a positive integer")
+	errInvalidWeightEnv   = errors.New("must be a non-negative integer")
+	errInvalidDatabaseURL = errors.New("must be a valid postgres:// or postgresql:// URL")
+	errAllModelsDisabled  = errors.New("at least one model weight must be positive")
 )
 
 type appConfig struct {
+	databaseURL    string
 	githubToken    string
 	repos          []trigger.Repo
 	pollInterval   time.Duration
@@ -38,6 +41,11 @@ type appConfig struct {
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
 	var errs []error
+
+	databaseURL, err := requireDatabaseURL(getenv, "DATABASE_URL")
+	if err != nil {
+		errs = append(errs, err)
+	}
 
 	token, err := requireEnv(getenv, "GITHUB_TOKEN")
 	if err != nil {
@@ -117,6 +125,7 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 	}
 
 	return appConfig{
+		databaseURL:    databaseURL,
 		githubToken:    token,
 		repos:          repos,
 		pollInterval:   time.Duration(pollSecs) * time.Second,
@@ -128,6 +137,18 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		codexWeight:    codexWeight,
 		palette:        theme,
 	}, nil
+}
+
+func requireDatabaseURL(getenv func(string) string, key string) (string, error) {
+	raw, err := requireEnv(getenv, key)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		return "", fmt.Errorf("%s: %w", key, errInvalidDatabaseURL)
+	}
+	return raw, nil
 }
 
 func requireEnv(getenv func(string) string, key string) (string, error) {

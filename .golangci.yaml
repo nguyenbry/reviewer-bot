@@ -19,6 +19,14 @@ formatters:
         - prefix(github.com/nguyenbry/reviewer-bot)
 linters:
   settings:
+    depguard:
+      rules:
+        native-db-types:
+          files:
+            - "$all"
+          deny:
+            - pkg: github.com/jackc/pgx/v5/pgtype
+              desc: Use native Go types. Add the missing sqlc override and run 'just sqlc'.
     gocritic:
       # Only ruleguard, which runs the repo's own rules in lintrules/rules.go.
       disable-all: true
@@ -52,6 +60,7 @@ linters:
         - '^syscall\.SysProcAttr$'
         - '^charm\.land/log/v2\.Options$'
         - '^charm\.land/bubbletea/v2\.(Key|KeyPressMsg|KeyReleaseMsg|View)$'
+        - '^github\.com/jackc/pgx/v5\.TxOptions$'
     mnd:
       # Only flag a bare number passed straight into a function call — the case
       # this catches is a timeout, permission mode, or limit with no name
@@ -66,6 +75,7 @@ linters:
       ignored-files:
         - '.*_test\.go'
   enable:
+    - depguard
     - err113
     - errcheck
     - errorlint
@@ -79,9 +89,12 @@ linters:
     - mnd
     - nolintlint
     - perfsprint
+    - rowserrcheck
+    - sqlclosecheck
     - staticcheck
     - unconvert
     - unparam
+    - unqueryvet
     - unused
     - wastedassign
   exclusions:

@@ -52,10 +52,18 @@ check path="./...":
     go vet {{ path }} & vet_pid=$!
     wait_checks "$build_pid" "$vet_pid"
 
+# The sqlc command. `go tool sqlc` builds the version go.mod pins. Set SQLC to
+# a prebuilt release binary when you want to skip the source build.
+sqlc_bin := env("SQLC", "go tool sqlc")
+
+# Regenerate typed Postgres queries from store/migrations and store/queries.
+sqlc:
+    {{ sqlc_bin }} generate -f store/sqlc.yaml
+
 # Run the Go test suite. Extra flags pass through: `just test -run TestRun ./...`.
 [positional-arguments]
 test *args="./...":
     go test "$@"
 
-# Run compile, vet, lint, and tests.
-verify: check lint test
+# Regenerate sqlc queries, then run compile, vet, lint, and tests.
+verify: sqlc check lint test

@@ -17,22 +17,37 @@ import (
 
 	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/prompt"
+	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/task"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
+const (
+	dbStartupTimeout = 30 * time.Second
+	dbOpTimeout      = 10 * time.Second
+	saveQueueBuffer  = 64
+)
+
 type prLister interface {
-	ListRecent(ctx context.Context, limit int) ([]trigger.Summary, error)
+	ListPage(ctx context.Context, page, pageSize int) (trigger.Page, error)
+}
+
+type taskHistoryStore interface {
+	SaveTask(ctx context.Context, t loop.Task) error
+	DeleteTasks(ctx context.Context, ids []uint64) (int64, error)
 }
 
 var (
-	_ loop.Source     = (*trigger.Poller)(nil)
-	_ prLister        = (*trigger.Poller)(nil)
-	_ availableRunner = (*task.CommandRunner)(nil)
-	_ availableRunner = (*task.ClaudeRunner)(nil)
-	_ availableRunner = (*task.AgyRunner)(nil)
-	_ availableRunner = (*task.CodexRunner)(nil)
-	_ loop.Router     = (*loop.WeightedRouter)(nil)
+	_ loop.Source            = (*trigger.Poller)(nil)
+	_ prLister               = (*trigger.Poller)(nil)
+	_ availableRunner        = (*task.CommandRunner)(nil)
+	_ availableRunner        = (*task.ClaudeRunner)(nil)
+	_ availableRunner        = (*task.AgyRunner)(nil)
+	_ availableRunner        = (*task.CodexRunner)(nil)
+	_ loop.InteractiveRunner = (*task.AgyRunner)(nil)
+	_ loop.InteractiveRunner = (*task.ClaudeRunner)(nil)
+	_ loop.Router            = (*loop.WeightedRouter)(nil)
+	_ taskHistoryStore       = (*store.Store)(nil)
 )
 
 func main() {
@@ -59,16 +74,20 @@ func main() {
 // session is everything one run of the app needs, so the real app and the demo
 // differ only in how they build it.
 type session struct {
-	cfg     appConfig
-	source  loop.Source
-	lister  prLister
-	router  *loop.WeightedRouter
-	prompts []prompt.File
-	skipped []skippedCLI
-	close   func()
+	cfg           appConfig
+	source        loop.Source
+	lister        prLister
+	router        *loop.WeightedRouter
+	prompts       []prompt.File
+	skipped       []skippedCLI
+	history       taskHistoryStore
+	initialTasks  []loop.Task
+	initialNextID uint64
+	close         func()
 }
 
-// newSession loads the configuration and checks every CLI the bot relies on.
+// newSession loads the configuration, probes and migrates Postgres, loads saved
+// review history, and checks every CLI the bot relies on.
 func newSession(ctx context.Context) (session, error) {
 	// Load local .env if present without overriding existing environment variables.
 	_ = godotenv.Load()
@@ -77,6 +96,24 @@ func newSession(ctx context.Context) (session, error) {
 	if err != nil {
 		return session{}, fmt.Errorf("invalid configuration: %w", err)
 	}
+
+	dbCtx, cancelDB := context.WithTimeout(ctx, dbStartupTimeout)
+	defer cancelDB()
+	historyStore, err := store.Open(dbCtx, cfg.databaseURL)
+	if err != nil {
+		return session{}, fmt.Errorf("initialize database: %w", err)
+	}
+	keepStore := false
+	defer func() {
+		if !keepStore {
+			historyStore.Close()
+		}
+	}()
+	initialTasks, initialNextID, err := historyStore.LoadTasks(dbCtx)
+	if err != nil {
+		return session{}, fmt.Errorf("load saved review history: %w", err)
+	}
+
 	poller, err := trigger.NewPoller(trigger.Config{
 		Token:      cfg.githubToken,
 		Repos:      cfg.repos,
@@ -103,14 +140,18 @@ func newSession(ctx context.Context) (session, error) {
 	if err := checkGHAccess(ghCtx, cfg.repos); err != nil {
 		return session{}, err
 	}
+	keepStore = true
 	return session{
-		cfg:     cfg,
-		source:  poller,
-		lister:  poller,
-		router:  router,
-		prompts: prompts,
-		skipped: skipped,
-		close:   func() {},
+		cfg:           cfg,
+		source:        poller,
+		lister:        poller,
+		router:        router,
+		prompts:       prompts,
+		skipped:       skipped,
+		history:       historyStore,
+		initialTasks:  initialTasks,
+		initialNextID: initialNextID,
+		close:         historyStore.Close,
 	}, nil
 }
 
@@ -158,26 +199,92 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	type historyOp struct {
+		save   *loop.Task
+		delIDs []uint64
+		delRes chan tasksDeletedMsg
+	}
+
 	var p *tea.Program
+	var opCh chan historyOp
+	var stopOps chan struct{}
+	var opsDone chan struct{}
+	if s.history != nil {
+		opCh = make(chan historyOp, saveQueueBuffer)
+		stopOps = make(chan struct{})
+		opsDone = make(chan struct{})
+		go func() {
+			defer close(opsDone)
+			runOp := func(op historyOp) {
+				if op.save != nil {
+					saveCtx, cancelSave := context.WithTimeout(context.Background(), dbOpTimeout)
+					saveErr := s.history.SaveTask(saveCtx, *op.save)
+					cancelSave()
+					if saveErr != nil && ctx.Err() == nil {
+						p.Send(historySaveFailedMsg{taskID: op.save.ID(), err: saveErr})
+					}
+					return
+				}
+				delCtx, cancelDel := context.WithTimeout(ctx, dbOpTimeout)
+				removed, delErr := s.history.DeleteTasks(delCtx, op.delIDs)
+				cancelDel()
+				op.delRes <- tasksDeletedMsg{ids: op.delIDs, removed: removed, err: delErr}
+			}
+			for {
+				select {
+				case op := <-opCh:
+					runOp(op)
+				case <-stopOps:
+					for {
+						select {
+						case op := <-opCh:
+							runOp(op)
+						default:
+							return
+						}
+					}
+				}
+			}
+		}()
+	}
+
 	runnerLoop, err := loop.NewWithRouter(s.source, s.router, loop.Config{
 		Prompts:        s.prompts,
 		PollInterval:   s.cfg.pollInterval,
 		MaxConcurrency: s.cfg.maxConcurrency,
 		TaskTimeout:    s.cfg.taskTimeout,
+		InitialNextID:  s.initialNextID,
 		OnEvent: func(ev loop.Event) {
+			if opCh != nil && ctx.Err() == nil {
+				if u, ok := ev.(loop.TaskUpdatedEvent); ok &&
+					(u.Task.Status() == loop.StatusSuccess || u.Task.Status() == loop.StatusError) {
+					finished := u.Task
+					opCh <- historyOp{save: &finished, delIDs: nil, delRes: nil}
+				}
+			}
 			p.Send(ev)
 		},
 	})
 	if err != nil {
+		if stopOps != nil {
+			close(stopOps)
+			<-opsDone
+		}
 		return fmt.Errorf("create loop: %w", err)
 	}
 
-	var loadPRs func() tea.Cmd
+	var loadPRPage func(gen uint64, page int, prefetch bool) tea.Cmd
 	if s.lister != nil {
-		loadPRs = func() tea.Cmd {
+		loadPRPage = func(gen uint64, page int, prefetch bool) tea.Cmd {
 			return func() tea.Msg {
-				prs, listErr := s.lister.ListRecent(ctx, pickerPRLimit)
-				return prsLoadedMsg{prs: prs, err: listErr}
+				data, listErr := s.lister.ListPage(ctx, page, pickerPageSize)
+				return prPageLoadedMsg{
+					gen:      gen,
+					page:     page,
+					prefetch: prefetch,
+					data:     data,
+					err:      listErr,
+				}
 			}
 		}
 	}
@@ -189,20 +296,67 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 		}
 	}
 
+	killTasks := func(ids []uint64) tea.Cmd {
+		targets := slices.Clone(ids)
+		return func() tea.Msg {
+			runnerLoop.Kill(ctx, targets...)
+			return nil
+		}
+	}
+
+	answerQuestion := func(id uint64, ans loop.Answer) tea.Cmd {
+		return func() tea.Msg {
+			runnerLoop.Answer(ctx, id, ans)
+			return nil
+		}
+	}
+
+	deleteTasks := func(ids []uint64) tea.Cmd {
+		targets := slices.Clone(ids)
+		return func() tea.Msg {
+			if opCh == nil {
+				return tasksDeletedMsg{ids: targets, removed: int64(len(targets)), err: nil}
+			}
+			resCh := make(chan tasksDeletedMsg, 1)
+			select {
+			case opCh <- historyOp{save: nil, delIDs: targets, delRes: resCh}:
+			case <-ctx.Done():
+				return tasksDeletedMsg{ids: targets, removed: 0, err: ctx.Err()}
+			}
+			select {
+			case res := <-resCh:
+				return res
+			case <-ctx.Done():
+				return tasksDeletedMsg{ids: targets, removed: 0, err: ctx.Err()}
+			}
+		}
+	}
+
 	m := newModel(modelConfig{
-		loadPRs:      loadPRs,
-		enqueuePRs:   enqueuePRs,
-		shares:       s.router.Shares(),
-		repos:        s.cfg.repos,
-		maxConcur:    s.cfg.maxConcurrency,
-		taskTimeout:  s.cfg.taskTimeout,
-		pollInterval: s.cfg.pollInterval,
-		palette:      s.cfg.palette,
-		clock:        time.Now,
+		loadPRPage:     loadPRPage,
+		enqueuePRs:     enqueuePRs,
+		killTasks:      killTasks,
+		answerQuestion: answerQuestion,
+		deleteTasks:    deleteTasks,
+		initialTasks:   s.initialTasks,
+		shares:         s.router.Shares(),
+		repos:          s.cfg.repos,
+		maxConcur:      s.cfg.maxConcurrency,
+		taskTimeout:    s.cfg.taskTimeout,
+		pollInterval:   s.cfg.pollInterval,
+		palette:        s.cfg.palette,
+		clock:          time.Now,
 	})
 
 	for _, skipped := range s.skipped {
 		m.warn(skipped.model+" is unavailable, so it gets no reviews", skipped.err)
+	}
+	if n := len(s.initialTasks); n > 0 {
+		noun := "reviews"
+		if n == 1 {
+			noun = "review"
+		}
+		m.note("●", emerald, tint(slate200, fmt.Sprintf("loaded %d saved %s", n, noun)))
 	}
 	m.note("●", sky, tint(slate200, "watching ")+m.repoLabel())
 
@@ -223,6 +377,10 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 	_, runErr := p.Run()
 	cancel()
 	<-loopDone
+	if stopOps != nil {
+		close(stopOps)
+		<-opsDone
+	}
 
 	if runErr != nil {
 		return fmt.Errorf("run tui: %w", runErr)

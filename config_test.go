@@ -13,6 +13,7 @@ import (
 
 func fullTestEnv() map[string]string {
 	return map[string]string{
+		"DATABASE_URL":          "postgres://postgres:postgres@127.0.0.1:5432/reviewer_bot?sslmode=disable",
 		"GITHUB_TOKEN":          "ghp_test",
 		"GITHUB_REPOS":          "acme/api, acme/web",
 		"POLL_INTERVAL_SECONDS": "10",
@@ -29,6 +30,9 @@ func TestLoadConfigValid(t *testing.T) {
 	cfg, err := loadConfig(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatalf("loadConfig() error = %v", err)
+	}
+	if cfg.databaseURL != env["DATABASE_URL"] {
+		t.Fatalf("databaseURL = %q", cfg.databaseURL)
 	}
 	if cfg.githubToken != "ghp_test" {
 		t.Fatalf("token = %q", cfg.githubToken)
@@ -103,6 +107,7 @@ func TestLoadConfigMissingAnyRequiredVarFails(t *testing.T) {
 	t.Parallel()
 
 	requiredKeys := []string{
+		"DATABASE_URL",
 		"GITHUB_TOKEN",
 		"GITHUB_REPOS",
 		"POLL_INTERVAL_SECONDS",
@@ -136,6 +141,7 @@ func TestLoadConfigReportsAllMissingVars(t *testing.T) {
 		t.Fatalf("loadConfig() error = %v, want errMissingEnvVar", err)
 	}
 	for _, key := range []string{
+		"DATABASE_URL",
 		"GITHUB_TOKEN",
 		"GITHUB_REPOS",
 		"POLL_INTERVAL_SECONDS",
@@ -157,6 +163,16 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		patch map[string]string
 		want  error
 	}{
+		{
+			name:  "non-postgres database url",
+			patch: map[string]string{"DATABASE_URL": "sqlite:///tmp/reviews.db"},
+			want:  errInvalidDatabaseURL,
+		},
+		{
+			name:  "postgres database url without host",
+			patch: map[string]string{"DATABASE_URL": "postgres:///reviews"},
+			want:  errInvalidDatabaseURL,
+		},
 		{
 			name:  "only commas in repos",
 			patch: map[string]string{"GITHUB_REPOS": " , , "},

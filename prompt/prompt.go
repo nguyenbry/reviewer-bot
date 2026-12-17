@@ -41,6 +41,13 @@ func Open(path string) (File, error) {
 	return f, nil
 }
 
+// Saved rebuilds a File from a persisted path without touching disk, so history
+// rows still render their prompt name even after a prompt file is moved or
+// deleted.
+func Saved(path string) File {
+	return File{path: strings.TrimSpace(path)}
+}
+
 // Name returns the file's name without its directory, for display.
 func (f File) Name() string { return filepath.Base(f.path) }
 

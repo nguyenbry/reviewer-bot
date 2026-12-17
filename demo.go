@@ -19,7 +19,9 @@ const (
 	demoTimeout      = 40 * time.Second
 	demoConcurrency  = 3
 	demoFirstPR      = 212
+	demoListCount    = 120
 	demoListDelay    = 1500 * time.Millisecond
+	demoMoreDelay    = 450 * time.Millisecond
 	demoMinSteps     = 9
 	demoMoreSteps    = 22
 	demoMinPause     = 350 * time.Millisecond
@@ -27,6 +29,7 @@ const (
 	demoBurstOneIn   = 5
 	demoBurst        = 7
 	demoFailOneIn    = 7
+	demoAskOneIn     = 3
 	demoFilePerm     = 0o600
 	demoOutagePoll   = 5
 )
@@ -77,14 +80,26 @@ func newDemoSession(_ context.Context) (session, error) {
 	if err != nil {
 		return session{}, fmt.Errorf("demo repo: %w", err)
 	}
-	prs := make([]trigger.Summary, 0, len(demoTitles))
-	for i, title := range demoTitles {
-		pr, err := trigger.NewPullRequest(repo, demoFirstPR+i)
+	prs := make([]trigger.Summary, 0, demoListCount)
+	for i := range demoListCount {
+		num := demoFirstPR + demoListCount - 1 - i
+		title := demoTitles[i%len(demoTitles)]
+		pr, err := trigger.NewPullRequest(repo, num)
 		if err != nil {
 			return session{}, fmt.Errorf("demo pull request: %w", err)
 		}
-		age, draft := time.Duration(i*i+1)*13*time.Minute, i%5 == 3
-		prs = append(prs, trigger.NewSummary(pr.WithTitle(title).WithAuthor(demoAuthors[i%len(demoAuthors)]), draft, time.Now().Add(-age)))
+		age := time.Duration(i*i+1) * 13 * time.Minute
+		state := trigger.PRStateOpen
+		draft := false
+		switch i % 6 {
+		case 3:
+			draft = true
+		case 4:
+			state = trigger.PRStateMerged
+		case 5:
+			state = trigger.PRStateClosed
+		}
+		prs = append(prs, trigger.NewSummaryWithState(pr.WithTitle(title).WithAuthor(demoAuthors[i%len(demoAuthors)]), state, draft, time.Now().Add(-age)))
 	}
 
 	router, err := loop.NewWeightedRouter(
@@ -110,6 +125,7 @@ func newDemoSession(_ context.Context) (session, error) {
 	source := &demoSource{prs: prs, polls: 0, next: 0}
 	return session{
 		cfg: appConfig{
+			databaseURL:    "",
 			githubToken:    "",
 			repos:          []trigger.Repo{repo},
 			pollInterval:   demoPollInterval,
@@ -121,12 +137,15 @@ func newDemoSession(_ context.Context) (session, error) {
 			codexWeight:    defaultCodexWeight,
 			palette:        palettes[0],
 		},
-		source:  source,
-		lister:  source,
-		router:  router,
-		prompts: prompts,
-		skipped: nil,
-		close:   removeDir,
+		source:        source,
+		lister:        source,
+		router:        router,
+		prompts:       prompts,
+		skipped:       nil,
+		history:       nil,
+		initialTasks:  nil,
+		initialNextID: 0,
+		close:         removeDir,
 	}, nil
 }
 
@@ -167,12 +186,29 @@ func (s *demoSource) Poll(_ context.Context) ([]trigger.PullRequest, error) {
 	return found, nil
 }
 
-func (s *demoSource) ListRecent(ctx context.Context, limit int) ([]trigger.Summary, error) {
+func (s *demoSource) ListPage(ctx context.Context, page, pageSize int) (trigger.Page, error) {
+	delay := demoListDelay
+	if page > 1 {
+		delay = demoMoreDelay
+	}
 	select {
-	case <-time.After(demoListDelay):
-		return s.prs[:min(limit, len(s.prs))], nil
+	case <-time.After(delay):
+		if page <= 0 || pageSize <= 0 {
+			return trigger.Page{}, nil
+		}
+		start := (page - 1) * pageSize
+		if start >= len(s.prs) {
+			return trigger.NewPage(nil, 0, false), nil
+		}
+		end := min(start+pageSize, len(s.prs))
+		hasMore := end < len(s.prs)
+		nextPage := 0
+		if hasMore {
+			nextPage = page + 1
+		}
+		return trigger.NewPage(s.prs[start:end], nextPage, hasMore), nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return trigger.Page{}, ctx.Err()
 	}
 }
 
@@ -183,9 +219,35 @@ type demoRunner struct {
 
 func (r demoRunner) Model() string { return r.model }
 
-func (r demoRunner) Run(ctx context.Context, _ trigger.PullRequest, _ prompt.File, emit func(string)) error {
+func (r demoRunner) Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, emit func(string)) error {
+	return r.RunInteractive(ctx, pr, file, emit, nil)
+}
+
+func (r demoRunner) RunInteractive(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(string), ask loop.AskFunc) error {
 	emit("session started (" + r.model + ")")
-	for range demoMinSteps + rand.IntN(demoMoreSteps) {
+	steps := demoMinSteps + rand.IntN(demoMoreSteps)
+	askAt := -1
+	if ask != nil && rand.IntN(demoAskOneIn) == 0 {
+		askAt = steps / 2
+	}
+	for step := range steps {
+		if step == askAt {
+			emit("waiting for approval: Post formal GitHub review")
+			ans, err := ask(ctx, loop.PromptRequest{
+				Kind:  loop.InteractionPermission,
+				Title: "Post formal GitHub review",
+				Body:  fmt.Sprintf("gh api repos/%s/pulls/%d/reviews --method POST --input review.json", pr.Repo().FullName(), pr.Number()),
+				Options: []loop.Option{
+					{ID: "allow", Label: "Allow", Description: "allow_once"},
+					{ID: "deny", Label: "Deny", Description: "reject_once"},
+				},
+				AllowFreeText: false,
+			})
+			if err != nil {
+				return err
+			}
+			emit("permission response: " + ans.OptionID)
+		}
 		select {
 		case <-time.After(demoMinPause + rand.N(demoMorePause)):
 			lines := 1

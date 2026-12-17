@@ -68,3 +68,15 @@ func TestRenderFillsInRepo(t *testing.T) {
 		}
 	}
 }
+
+func TestSavedRebuildsDisplayNameWithoutDiskAccess(t *testing.T) {
+	t.Parallel()
+
+	f := Saved("  prompts/deleted-review.md  ")
+	if got := f.String(); got != "prompts/deleted-review.md" {
+		t.Errorf("String() = %q, want %q", got, "prompts/deleted-review.md")
+	}
+	if got := f.Name(); got != "deleted-review.md" {
+		t.Errorf("Name() = %q, want %q", got, "deleted-review.md")
+	}
+}

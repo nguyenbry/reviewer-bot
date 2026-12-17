@@ -4,15 +4,18 @@
 package task
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -167,11 +170,7 @@ func runProcess(
 		if cmd.Process == nil {
 			return nil
 		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
+		return killProcessTree(cmd.Process.Pid)
 	}
 	cmd.Env = env
 
@@ -201,6 +200,9 @@ func runProcess(
 		return fmt.Errorf("%s: %w (%w)", label, ErrTimedOut, context.DeadlineExceeded)
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return fmt.Errorf("%s: %w", label, cause)
+		}
 		return fmt.Errorf("%s: %w", label, ctx.Err())
 	}
 
@@ -217,6 +219,129 @@ func runProcess(
 	}
 
 	return fmt.Errorf("start %s: %w", label, err)
+}
+
+// runInteractiveProcess executes name with args inside its own process group
+// with bidirectional stdin/stdout pipes so an interactive runner can answer
+// permission requests or questions mid-run. If ctx is canceled or drive returns
+// an error, the full descendant process tree is terminated cleanly.
+func runInteractiveProcess(
+	ctx context.Context,
+	name string,
+	args []string,
+	label string,
+	env []string,
+	stderr *limitedBuffer,
+	drive func(ctx context.Context, stdin io.WriteCloser, stdout io.Reader) error,
+) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = processWaitDelay
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return killProcessTree(cmd.Process.Pid)
+	}
+	cmd.Env = env
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("open %s stdin: %w", label, err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("open %s stdout: %w", label, err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", label, err)
+	}
+
+	var closeOnce sync.Once
+	closeStdin := func() {
+		closeOnce.Do(func() { _ = stdin.Close() })
+	}
+
+	driveErr := drive(ctx, &onceWriteCloser{WriteCloser: stdin, close: closeStdin}, stdout)
+	closeStdin()
+
+	if driveErr != nil && ctx.Err() == nil && cmd.Process != nil {
+		_ = killProcessTree(cmd.Process.Pid)
+	}
+
+	_, _ = io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w (%w)", label, ErrTimedOut, context.DeadlineExceeded)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return fmt.Errorf("%s: %w", label, cause)
+		}
+		return fmt.Errorf("%s: %w", label, ctx.Err())
+	}
+	if driveErr != nil {
+		return driveErr
+	}
+	if waitErr != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+			var captured string
+			if stderr != nil {
+				captured = strings.TrimSpace(stderr.buf.String())
+			}
+			return &ExitError{
+				Code:   exitErr.ExitCode(),
+				Stderr: captured,
+				Err:    exitErr,
+			}
+		}
+		return fmt.Errorf("wait %s: %w", label, waitErr)
+	}
+	return nil
+}
+
+type onceWriteCloser struct {
+	io.WriteCloser
+	close func()
+}
+
+func (w *onceWriteCloser) Close() error {
+	w.close()
+	return nil
+}
+
+// readBoundedLine reads one '\n'-delimited line from br, capping stored memory
+// at limit bytes and discarding any oversized tail straight to the next newline.
+func readBoundedLine(br *bufio.Reader, limit int) (string, bool, error) {
+	var buf []byte
+	truncated := false
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) && (len(buf) > 0 || truncated) {
+				return strings.TrimRight(string(buf), "\r"), truncated, nil
+			}
+			return "", false, err
+		}
+		if !truncated {
+			rem := limit - len(buf)
+			if len(chunk) > rem {
+				buf = append(buf, chunk[:rem]...)
+				truncated = true
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		if !isPrefix {
+			return strings.TrimRight(string(buf), "\r"), truncated, nil
+		}
+	}
 }
 
 // lineWriter is a non-failing io.Writer that splits incoming bytes on '\n',

@@ -1,8 +1,11 @@
 package task
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 )
 
@@ -23,6 +27,7 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	}
 
 	argsFile := filepath.Join(dir, "args.txt")
+	stdinFile := filepath.Join(dir, "stdin.jsonl")
 	ndjsonFile := filepath.Join(dir, "stream.ndjson")
 	hugePayload := strings.Repeat("x", maxParsedLineBytes+1024)
 	ndjson := strings.Join([]string{
@@ -37,7 +42,7 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	}
 
 	fakeClaude := filepath.Join(dir, "fake-claude.sh")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\ncat " + ndjsonFile + "\necho noisy-stderr >&2\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nhead -n 1 > " + stdinFile + "\ncat " + ndjsonFile + "\necho noisy-stderr >&2\n"
 	if err := os.WriteFile(fakeClaude, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake claude: %v", err)
 	}
@@ -72,12 +77,26 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 		"--dangerously-skip-permissions",
 		"--model", claudeModel,
 		"--effort", claudeEffort,
+		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose",
-		"The PR number is 7. You're running in the `claude -p` mode. Review this PR carefully:",
+		"--permission-prompts", "host",
 	}
 	if !slices.Equal(gotLines, wantLines) {
 		t.Fatalf("argv = %q, want %q", gotLines, wantLines)
+	}
+
+	stdinRaw, err := os.ReadFile(stdinFile)
+	if err != nil {
+		t.Fatalf("read stdin prompt: %v", err)
+	}
+	var gotUser claudeUserInput
+	if err := json.Unmarshal(stdinRaw, &gotUser); err != nil {
+		t.Fatalf("unmarshal stdin prompt %q: %v", string(stdinRaw), err)
+	}
+	wantPrompt := "The PR number is 7. You're running in the `claude -p` mode. Review this PR carefully:"
+	if gotUser.Type != "user" || gotUser.Message.Content != wantPrompt {
+		t.Fatalf("stdin user message = %+v, want %q", gotUser, wantPrompt)
 	}
 
 	wantEmitted := []string{
@@ -99,14 +118,17 @@ func TestClaudeRunnerInvokesBinaryAndStreamsNDJSON(t *testing.T) {
 	if err := runner.Run(t.Context(), testPR(t), file, nil); err != nil {
 		t.Fatalf("second Run() error = %v", err)
 	}
-	gotRaw, err = os.ReadFile(argsFile)
+	stdinRaw, err = os.ReadFile(stdinFile)
 	if err != nil {
-		t.Fatalf("read second recorded args: %v", err)
+		t.Fatalf("read second stdin prompt: %v", err)
 	}
-	gotLines = strings.Split(strings.TrimSuffix(string(gotRaw), "\n"), "\n")
-	wantLines[len(wantLines)-1] = "The PR number is 7. You're running in the `claude -p` mode. Updated prompt"
-	if !slices.Equal(gotLines, wantLines) {
-		t.Fatalf("second argv = %q, want %q", gotLines, wantLines)
+	var gotSecond claudeUserInput
+	if err := json.Unmarshal(stdinRaw, &gotSecond); err != nil {
+		t.Fatalf("unmarshal second stdin prompt: %v", err)
+	}
+	wantSecond := "The PR number is 7. You're running in the `claude -p` mode. Updated prompt"
+	if gotSecond.Message.Content != wantSecond {
+		t.Fatalf("second prompt = %q, want %q", gotSecond.Message.Content, wantSecond)
 	}
 }
 
@@ -256,5 +278,70 @@ func TestClaudeRunnerAvailableDetectsMissingAndFailingBinary(t *testing.T) {
 	runner.binary = broken
 	if err := runner.Available(t.Context()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("failing binary err = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestHelperFakeClaudeControl(t *testing.T) {
+	recFile := os.Getenv("REVIEW_BOT_FAKE_CLAUDE_RECORD")
+	if recFile == "" {
+		return
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	if !sc.Scan() {
+		os.Exit(2)
+	}
+	// Send a permission control_request, then an AskUserQuestion control_request.
+	fmt.Println(`{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"gh api --method POST"}}}`)
+	var responses []string
+	if sc.Scan() {
+		responses = append(responses, sc.Text())
+	}
+	fmt.Println(`{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"header":"Review style","question":"Post inline comments?","options":[{"label":"Yes","description":"One per finding"},{"label":"No","description":"Summary only"}]}]}}}`)
+	if sc.Scan() {
+		responses = append(responses, sc.Text())
+	}
+	_ = os.WriteFile(recFile, []byte(strings.Join(responses, "\n")+"\n"), 0o600)
+	fmt.Println(`{"type":"result","subtype":"success","is_error":false,"result":"Posted review"}`)
+	os.Exit(0)
+}
+
+func TestClaudeRunnerHandlesBidirectionalControlRequests(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	recFile := filepath.Join(dir, "responses.jsonl")
+	wrapper := filepath.Join(dir, "fake-claude-ctrl.sh")
+	script := fmt.Sprintf("#!/bin/sh\nREVIEW_BOT_FAKE_CLAUDE_RECORD=%q exec %q -test.run='^TestHelperFakeClaudeControl$' -- \"$@\"\n", recFile, os.Args[0])
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+
+	runner := NewClaudeRunner()
+	runner.binary = wrapper
+
+	var seen []loop.PromptRequest
+	err := runner.RunInteractive(t.Context(), testPR(t), testPrompt(t, "Review PR"), nil,
+		func(_ context.Context, req loop.PromptRequest) (loop.Answer, error) {
+			seen = append(seen, req)
+			if req.Kind == loop.InteractionPermission {
+				return loop.Answer{OptionID: "allow", Text: ""}, nil
+			}
+			return loop.Answer{OptionID: "1", Text: ""}, nil
+		})
+	if err != nil {
+		t.Fatalf("RunInteractive() error = %v", err)
+	}
+	if len(seen) != 2 || seen[0].Kind != loop.InteractionPermission || seen[1].Kind != loop.InteractionQuestion {
+		t.Fatalf("seen requests = %+v, want [permission, question]", seen)
+	}
+
+	raw, err := os.ReadFile(recFile)
+	if err != nil {
+		t.Fatalf("read recorded control responses: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, `"request_id":"req-1"`) || !strings.Contains(text, `"behavior":"allow"`) ||
+		!strings.Contains(text, `"request_id":"req-2"`) || !strings.Contains(text, `"Post inline comments?":"Yes"`) {
+		t.Fatalf("recorded control responses = %s", text)
 	}
 }

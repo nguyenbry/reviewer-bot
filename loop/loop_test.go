@@ -115,6 +115,7 @@ func TestLoopRespectsConcurrencyLimitAndFIFOQueue(t *testing.T) {
 		PollInterval:   time.Hour,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			u, ok := ev.(TaskUpdatedEvent)
 			if !ok {
@@ -215,6 +216,7 @@ func TestLoopDeduplicatesActiveIdempotencyKey(t *testing.T) {
 		PollInterval:   15 * time.Millisecond,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			switch e := ev.(type) {
 			case TaskSkippedEvent:
@@ -281,6 +283,7 @@ func TestLoopEnforcesPerTaskTimeout(t *testing.T) {
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    60 * time.Millisecond,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			if u, ok := ev.(TaskUpdatedEvent); ok && u.Task.Status() == StatusError {
 				errored <- u.Task
@@ -335,6 +338,7 @@ func TestLoopSurfacesPollErrorsAndKeepsListening(t *testing.T) {
 		PollInterval:   15 * time.Millisecond,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			switch e := ev.(type) {
 			case PollFailedEvent:
@@ -414,6 +418,7 @@ func TestLoopStreamsBoundedTrailingOutputAndClearsOnFinish(t *testing.T) {
 		PollInterval:   time.Hour,
 		MaxConcurrency: 1,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			u, ok := ev.(TaskUpdatedEvent)
 			if !ok {
@@ -510,6 +515,7 @@ func TestLoopManualEnqueueRespectsQueueLimitAndDedup(t *testing.T) {
 		PollInterval:   time.Hour,
 		MaxConcurrency: 2,
 		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
 		OnEvent: func(ev Event) {
 			switch e := ev.(type) {
 			case TaskSkippedEvent:
@@ -571,5 +577,332 @@ func TestLoopManualEnqueueRespectsQueueLimitAndDedup(t *testing.T) {
 
 	if got := maxRunning.Load(); got != 2 {
 		t.Fatalf("max concurrent tasks = %d, want 2", got)
+	}
+}
+
+func TestLoopInitialNextIDContinuesAbovePersistedIDs(t *testing.T) {
+	t.Parallel()
+
+	src := &fakeSource{
+		mu: sync.Mutex{},
+		polls: []pollResult{
+			{prs: []trigger.PullRequest{mustPR(t, 77)}, err: nil},
+		},
+		idx: 0,
+	}
+	done := make(chan Task, 1)
+	l, err := New(src, runnerFunc(func(_ context.Context, _ trigger.PullRequest, _ func(string)) error {
+		return nil
+	}), Config{
+		Prompts:        []prompt.File{testPrompt(t)},
+		PollInterval:   time.Hour,
+		MaxConcurrency: 1,
+		TaskTimeout:    5 * time.Second,
+		InitialNextID:  42,
+		OnEvent: func(ev Event) {
+			if u, ok := ev.(TaskUpdatedEvent); ok && u.Task.Status() == StatusSuccess {
+				done <- u.Task
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- l.Run(ctx) }()
+
+	select {
+	case task := <-done:
+		if task.ID() != 43 {
+			t.Fatalf("task.ID() = %d, want 43", task.ID())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for task")
+	}
+	cancel()
+	<-runDone
+}
+
+func TestRestoreTaskDerivesStatusAndDuration(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, time.May, 1, 10, 0, 0, 0, time.UTC)
+	end1 := start.Add(12 * time.Second)
+	end2 := start.Add(25 * time.Second)
+
+	r1 := RestoreRun(prompt.Saved("prompts/a.md"), "claude-opus-5-5", start, end1, 14, nil)
+	r2 := RestoreRun(prompt.Saved("prompts/b.md"), "gpt-6.3-astra", start, end2, -3, errTestPoll)
+	task := RestoreTask(99, mustPR(t, 15), start.Add(-time.Second), []Run{r1, r2})
+
+	if task.ID() != 99 || task.Status() != StatusError {
+		t.Fatalf("restored task id=%d status=%s, want 99 error", task.ID(), task.Status())
+	}
+	if task.Duration(end2.Add(time.Hour)) != 25*time.Second {
+		t.Fatalf("duration = %v, want 25s", task.Duration(end2.Add(time.Hour)))
+	}
+	runs := task.Runs()
+	if runs[0].Printed() != 14 || runs[1].Printed() != 0 || !errors.Is(runs[1].Err(), errTestPoll) {
+		t.Fatalf("unexpected restored runs: %+v", runs)
+	}
+}
+
+func TestLoopKillCancelsOnlySelectedRunningTaskAndFreesSlot(t *testing.T) {
+	t.Parallel()
+
+	src := &fakeSource{
+		mu: sync.Mutex{},
+		polls: []pollResult{
+			{prs: []trigger.PullRequest{mustPR(t, 1), mustPR(t, 2), mustPR(t, 3)}, err: nil},
+		},
+		idx: 0,
+	}
+
+	started := make(chan int, 3)
+	release := make(chan struct{})
+	runner := runnerFunc(func(ctx context.Context, pr trigger.PullRequest, _ func(string)) error {
+		started <- pr.Number()
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	})
+
+	var mu sync.Mutex
+	runningIDs := make(map[int]uint64)
+	finished := make(map[int]Task)
+	task1Killed := make(chan Task, 1)
+	allDone := make(chan struct{})
+
+	l, err := New(src, runner, Config{
+		Prompts:        []prompt.File{testPrompt(t)},
+		PollInterval:   time.Hour,
+		MaxConcurrency: 2,
+		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
+		OnEvent: func(ev Event) {
+			u, ok := ev.(TaskUpdatedEvent)
+			if !ok {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if u.Task.Status() == StatusRunning {
+				runningIDs[u.Task.PR().Number()] = u.Task.ID()
+			}
+			if u.Task.Status() == StatusSuccess || u.Task.Status() == StatusError {
+				finished[u.Task.PR().Number()] = u.Task
+				if u.Task.PR().Number() == 1 {
+					select {
+					case task1Killed <- u.Task:
+					default:
+					}
+				}
+				if len(finished) == 3 {
+					close(allDone)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- l.Run(ctx) }()
+
+	// Wait for PR #1 and #2 to occupy both slots while #3 waits in the queue.
+	<-started
+	<-started
+
+	var task1ID uint64
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		task1ID = runningIDs[1]
+		mu.Unlock()
+		if task1ID != 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if task1ID == 0 {
+		t.Fatal("did not observe running task ID for PR #1")
+	}
+
+	// Kill only PR #1 (plus a non-existent ID to verify unknown IDs are ignored).
+	if !l.Kill(ctx, task1ID, 99999) {
+		t.Fatal("Kill returned false")
+	}
+
+	select {
+	case killed := <-task1Killed:
+		if killed.Status() != StatusError || !errors.Is(killed.Runs()[0].Err(), ErrKilled) {
+			t.Fatalf("killed task = (status=%s err=%v), want error with ErrKilled", killed.Status(), killed.Runs()[0].Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for killed task #1 to finish")
+	}
+
+	// PR #3 should immediately take PR #1's freed slot while PR #2 keeps running.
+	select {
+	case num := <-started:
+		if num != 3 {
+			t.Fatalf("started PR #%d after killing #1, want queued PR #3", num)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued PR #3 to start in freed slot")
+	}
+
+	// Release #2 and #3 and verify both complete cleanly with StatusSuccess.
+	close(release)
+	select {
+	case <-allDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for #2 and #3 to succeed")
+	}
+
+	cancel()
+	<-runDone
+
+	mu.Lock()
+	defer mu.Unlock()
+	if finished[2].Status() != StatusSuccess || finished[3].Status() != StatusSuccess {
+		t.Fatalf("sibling/queued tasks = (#2:%s #3:%s), want both success", finished[2].Status(), finished[3].Status())
+	}
+}
+
+type interactiveFunc func(ctx context.Context, pr trigger.PullRequest, emit func(string), ask AskFunc) error
+
+func (interactiveFunc) Model() string { return "interactive-model" }
+
+func (f interactiveFunc) Run(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(string)) error {
+	return f(ctx, pr, emit, nil)
+}
+
+func (f interactiveFunc) RunInteractive(ctx context.Context, pr trigger.PullRequest, _ prompt.File, emit func(string), ask AskFunc) error {
+	return f(ctx, pr, emit, ask)
+}
+
+func TestLoopInteractiveQuestionAnswerAndKillCleanup(t *testing.T) {
+	t.Parallel()
+
+	src := &fakeSource{
+		mu: sync.Mutex{},
+		polls: []pollResult{
+			{prs: []trigger.PullRequest{mustPR(t, 10), mustPR(t, 11)}, err: nil},
+		},
+		idx: 0,
+	}
+
+	var gotAnswer Answer
+	runner := interactiveFunc(func(ctx context.Context, pr trigger.PullRequest, _ func(string), ask AskFunc) error {
+		ans, err := ask(ctx, PromptRequest{
+			Kind:  InteractionPermission,
+			Title: fmt.Sprintf("Allow PR #%d", pr.Number()),
+			Body:  "gh api --method POST",
+			Options: []Option{
+				{ID: "allow", Label: "Allow", Description: ""},
+				{ID: "deny", Label: "Deny", Description: ""},
+			},
+			AllowFreeText: false,
+		})
+		if err != nil {
+			return err
+		}
+		if pr.Number() == 10 {
+			gotAnswer = ans
+		}
+		return nil
+	})
+
+	asked := make(chan Question, 4)
+	resolved := make(chan uint64, 4)
+	finished := make(chan Task, 4)
+
+	l, err := New(src, runner, Config{
+		Prompts:        []prompt.File{testPrompt(t)},
+		PollInterval:   time.Hour,
+		MaxConcurrency: 2,
+		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
+		OnEvent: func(ev Event) {
+			switch e := ev.(type) {
+			case QuestionAskedEvent:
+				asked <- e.Question
+			case QuestionResolvedEvent:
+				resolved <- e.ID
+			case TaskUpdatedEvent:
+				if e.Task.Status() == StatusSuccess || e.Task.Status() == StatusError {
+					finished <- e.Task
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- l.Run(ctx) }()
+
+	qByPR := make(map[int]Question, 2)
+	for range 2 {
+		select {
+		case q := <-asked:
+			qByPR[q.PR().Number()] = q
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for interactive questions")
+		}
+	}
+
+	// Answer PR #10 -> should resolve and succeed.
+	if !l.Answer(ctx, qByPR[10].ID(), Answer{OptionID: "allow", Text: ""}) {
+		t.Fatal("Answer returned false")
+	}
+	// Kill PR #11 while paused on its question -> should resolve and fail with ErrKilled.
+	if !l.Kill(ctx, qByPR[11].TaskID()) {
+		t.Fatal("Kill returned false")
+	}
+
+	resolvedSet := make(map[uint64]bool)
+	for len(resolvedSet) < 2 {
+		select {
+		case id := <-resolved:
+			resolvedSet[id] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for resolved questions; got %v", resolvedSet)
+		}
+	}
+
+	doneByPR := make(map[int]Task, 2)
+	for len(doneByPR) < 2 {
+		select {
+		case task := <-finished:
+			doneByPR[task.PR().Number()] = task
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for interactive tasks to finish")
+		}
+	}
+
+	cancel()
+	<-runDone
+
+	if gotAnswer.OptionID != "allow" {
+		t.Fatalf("delivered answer = %+v, want option allow", gotAnswer)
+	}
+	if doneByPR[10].Status() != StatusSuccess {
+		t.Fatalf("PR #10 status = %s, want success", doneByPR[10].Status())
+	}
+	if doneByPR[11].Status() != StatusError || !errors.Is(doneByPR[11].Runs()[0].Err(), ErrKilled) {
+		t.Fatalf("PR #11 = (status=%s err=%v), want error with ErrKilled", doneByPR[11].Status(), doneByPR[11].Runs()[0].Err())
 	}
 }

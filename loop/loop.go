@@ -33,6 +33,8 @@ var (
 	ErrInvalidTaskTimeout = errors.New("task timeout must be positive")
 	// ErrNoPrompt reports a missing or unopened prompt file.
 	ErrNoPrompt = errors.New("at least one opened prompt file is required")
+	// ErrKilled reports a running task terminated explicitly by the user.
+	ErrKilled = errors.New("killed by user")
 )
 
 // Source polls for newly eligible pull requests.
@@ -73,11 +75,14 @@ func SingleRunner(r Runner) Router {
 
 // Config configures a Loop. Every task runs each of Prompts at once.
 // MaxConcurrency limits tasks, not runs, and TaskTimeout applies to each run.
+// InitialNextID seeds the monotonic task ID counter so new tasks start strictly
+// above any persisted history loaded at startup.
 type Config struct {
 	Prompts        []prompt.File
 	PollInterval   time.Duration
 	MaxConcurrency int
 	TaskTimeout    time.Duration
+	InitialNextID  uint64
 	OnEvent        func(Event)
 }
 
@@ -90,9 +95,29 @@ type Loop struct {
 	pollInterval   time.Duration
 	maxConcurrency int
 	taskTimeout    time.Duration
+	initialNextID  uint64
 	onEvent        func(Event)
 	now            func() time.Time
 	manualCh       chan []trigger.PullRequest
+	killCh         chan []uint64
+	askCh          chan askRequest
+	answerCh       chan answerDelivery
+	cancelAskCh    chan uint64
+}
+
+type askRequest struct {
+	ref     runRef
+	pr      trigger.PullRequest
+	model   string
+	prompt  string
+	req     PromptRequest
+	replyCh chan Answer
+	idCh    chan uint64
+}
+
+type answerDelivery struct {
+	id  uint64
+	ans Answer
 }
 
 // New validates cfg and returns a Loop that runs every eligible PR on runner.
@@ -132,9 +157,14 @@ func NewWithRouter(source Source, router Router, cfg Config) (*Loop, error) {
 		pollInterval:   cfg.PollInterval,
 		maxConcurrency: cfg.MaxConcurrency,
 		taskTimeout:    cfg.TaskTimeout,
+		initialNextID:  cfg.InitialNextID,
 		onEvent:        cfg.OnEvent,
 		now:            time.Now,
 		manualCh:       make(chan []trigger.PullRequest, manualQueueBuffer),
+		killCh:         make(chan []uint64, manualQueueBuffer),
+		askCh:          make(chan askRequest, manualQueueBuffer),
+		answerCh:       make(chan answerDelivery, manualQueueBuffer),
+		cancelAskCh:    make(chan uint64, manualQueueBuffer),
 	}, nil
 }
 
@@ -148,6 +178,37 @@ func (l *Loop) Enqueue(ctx context.Context, prs ...trigger.PullRequest) bool {
 	batch := slices.Clone(prs)
 	select {
 	case l.manualCh <- batch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Kill cancels the contexts of the running tasks identified by taskIDs with
+// ErrKilled, terminating each task's subprocess tree and freeing its slot.
+// Unknown or already-finished IDs are ignored. Returns false if ctx is canceled
+// before the request is accepted.
+func (l *Loop) Kill(ctx context.Context, taskIDs ...uint64) bool {
+	if len(taskIDs) == 0 {
+		return true
+	}
+	batch := slices.Clone(taskIDs)
+	select {
+	case l.killCh <- batch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Answer delivers the user's response to a pending Question emitted via
+// QuestionAskedEvent. Unknown or already-resolved question IDs are ignored.
+func (l *Loop) Answer(ctx context.Context, questionID uint64, ans Answer) bool {
+	if questionID == 0 {
+		return true
+	}
+	select {
+	case l.answerCh <- answerDelivery{id: questionID, ans: ans}:
 		return true
 	case <-ctx.Done():
 		return false
@@ -317,13 +378,21 @@ func (l *Loop) Run(ctx context.Context) error {
 		runners []Runner
 	}
 
+	type pendingQuestion struct {
+		taskID  uint64
+		replyCh chan Answer
+	}
+
 	var (
-		nextID  uint64
-		queue   []queuedTask
-		active  = make(map[string]uint64)
-		tasks   = make(map[uint64]*Task)
-		rings   = make(map[runRef]*outputRing)
-		running int
+		nextID           = l.initialNextID
+		nextQuestionID   uint64
+		queue            []queuedTask
+		active           = make(map[string]uint64)
+		tasks            = make(map[uint64]*Task)
+		cancels          = make(map[uint64]context.CancelCauseFunc)
+		pendingQuestions = make(map[uint64]pendingQuestion)
+		rings            = make(map[runRef]*outputRing)
+		running          int
 	)
 
 	enqueue := func(pr trigger.PullRequest) {
@@ -372,6 +441,8 @@ func (l *Loop) Run(ctx context.Context) error {
 				entry.runs[i].startedAt = startedAt
 			}
 			started := entry.snapshot()
+			taskCtx, cancelTask := context.WithCancelCause(ctx)
+			cancels[started.id] = cancelTask
 			l.emit(TaskUpdatedEvent{Task: started})
 
 			for i, chosen := range item.runners {
@@ -380,13 +451,63 @@ func (l *Loop) Run(ctx context.Context) error {
 				rings[ref] = ring
 
 				wg.Go(func() {
-					runCtx, cancel := context.WithTimeout(ctx, l.taskTimeout)
+					runCtx, cancel := context.WithTimeout(taskCtx, l.taskTimeout)
 					defer cancel()
 
 					emitLine := func(line string) {
 						ring.push(line, ref, outCh)
 					}
-					err := chosen.Run(runCtx, started.pr, started.runs[i].prompt, emitLine)
+					runPrompt := started.runs[i].prompt
+					runModel := started.runs[i].model
+					var err error
+					if interactive, ok := chosen.(InteractiveRunner); ok {
+						ask := func(askCtx context.Context, req PromptRequest) (Answer, error) {
+							replyCh := make(chan Answer, 1)
+							idCh := make(chan uint64, 1)
+							select {
+							case l.askCh <- askRequest{
+								ref:     ref,
+								pr:      started.pr,
+								model:   runModel,
+								prompt:  runPrompt.Name(),
+								req:     req,
+								replyCh: replyCh,
+								idCh:    idCh,
+							}:
+							case <-askCtx.Done():
+								return Answer{}, context.Cause(askCtx)
+							case <-runCtx.Done():
+								return Answer{}, context.Cause(runCtx)
+							}
+							var qid uint64
+							select {
+							case qid = <-idCh:
+							case <-askCtx.Done():
+								return Answer{}, context.Cause(askCtx)
+							case <-runCtx.Done():
+								return Answer{}, context.Cause(runCtx)
+							}
+							select {
+							case ans := <-replyCh:
+								return ans, nil
+							case <-askCtx.Done():
+								select {
+								case l.cancelAskCh <- qid:
+								default:
+								}
+								return Answer{}, context.Cause(askCtx)
+							case <-runCtx.Done():
+								select {
+								case l.cancelAskCh <- qid:
+								default:
+								}
+								return Answer{}, context.Cause(runCtx)
+							}
+						}
+						err = interactive.RunInteractive(runCtx, started.pr, runPrompt, emitLine, ask)
+					} else {
+						err = chosen.Run(runCtx, started.pr, runPrompt, emitLine)
+					}
 					doneCh <- completion{
 						ref:        ref,
 						finishedAt: l.now(),
@@ -411,6 +532,16 @@ func (l *Loop) Run(ctx context.Context) error {
 		run.output = nil
 		run.err = comp.err
 		if entry.span().finished() {
+			if cancelTask, ok := cancels[entry.id]; ok {
+				cancelTask(nil)
+				delete(cancels, entry.id)
+			}
+			for qid, pq := range pendingQuestions {
+				if pq.taskID == entry.id {
+					delete(pendingQuestions, qid)
+					l.emit(QuestionResolvedEvent{ID: qid})
+				}
+			}
 			running--
 			delete(active, entry.pr.IdempotencyKey())
 			delete(tasks, entry.id)
@@ -443,6 +574,37 @@ func (l *Loop) Run(ctx context.Context) error {
 				enqueue(pr)
 			}
 			dispatch()
+
+		case ids := <-l.killCh:
+			for _, id := range ids {
+				if cancelTask, ok := cancels[id]; ok {
+					cancelTask(ErrKilled)
+				}
+			}
+
+		case req := <-l.askCh:
+			nextQuestionID++
+			qid := nextQuestionID
+			pendingQuestions[qid] = pendingQuestion{taskID: req.ref.taskID, replyCh: req.replyCh}
+			req.idCh <- qid
+			l.emit(QuestionAskedEvent{
+				Question: NewQuestion(qid, req.ref.taskID, req.ref.index, req.pr, req.model, req.prompt, req.req, l.now()),
+			})
+
+		case del := <-l.answerCh:
+			pq, ok := pendingQuestions[del.id]
+			if !ok {
+				continue
+			}
+			delete(pendingQuestions, del.id)
+			pq.replyCh <- del.ans
+			l.emit(QuestionResolvedEvent{ID: del.id})
+
+		case qid := <-l.cancelAskCh:
+			if _, ok := pendingQuestions[qid]; ok {
+				delete(pendingQuestions, qid)
+				l.emit(QuestionResolvedEvent{ID: qid})
+			}
 
 		case ref := <-outCh:
 			entry, ok := tasks[ref.taskID]
