@@ -251,7 +251,7 @@ func (p *Poller) pollRepo(ctx context.Context, state *repoState) ([]PullRequest,
 				number: pr.Number,
 				title:  "",
 				author: "",
-			}.WithTitle(pr.Title))
+			}.WithTitle(pr.Title).WithAuthor(pr.User.Login))
 		}
 	}
 

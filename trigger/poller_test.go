@@ -38,7 +38,10 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
 		Draft  bool   `json:"draft"`
-		Base   struct {
+		User   struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Base struct {
 			Repo struct {
 				ID      int64  `json:"id"`
 				HTMLURL string `json:"html_url"`
@@ -51,6 +54,9 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 			Number: num,
 			Title:  fmt.Sprintf("Change %d", num),
 			Draft:  draft,
+			User: struct {
+				Login string `json:"login"`
+			}{Login: fmt.Sprintf("dev%d", num)},
 			Base: struct {
 				Repo struct {
 					ID      int64  `json:"id"`
@@ -139,6 +145,9 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 	}
 	if got[0].Title() != "Change 2" || got[1].Title() != "Change 3" {
 		t.Fatalf("titles = %q, %q, want them from GitHub", got[0].Title(), got[1].Title())
+	}
+	if got[0].Author() != "dev2" || got[1].Author() != "dev3" {
+		t.Fatalf("authors = %q, %q, want them from GitHub", got[0].Author(), got[1].Author())
 	}
 
 	// Poll 3: 304 Not Modified -> no events.
