@@ -186,9 +186,10 @@ func (m model) pickerLines(p prPicker, rows, width int) []string {
 	}
 
 	activeKeys := m.activeTaskKeys()
-	refWidth := 0
+	var cols pickerColumns
 	for _, pr := range p.prs {
-		refWidth = max(refWidth, visibleWidth(m.prRef(pr.PullRequest, white)))
+		cols.ref = max(cols.ref, visibleWidth(m.prRef(pr.PullRequest, white)))
+		cols.author = max(cols.author, visibleWidth(author(pr.Author(), 0)))
 	}
 	end := min(len(p.prs), p.scroll+rows)
 	lines := make([]string, 0, end-p.scroll)
@@ -196,7 +197,7 @@ func (m model) pickerLines(p prPicker, rows, width int) []string {
 		key := p.prs[i].IdempotencyKey()
 		_, checked := p.selected[key]
 		_, active := activeKeys[key]
-		lines = append(lines, m.pickerRow(p.prs[i], i == p.cursor, checked, active, refWidth, width))
+		lines = append(lines, m.pickerRow(p.prs[i], i == p.cursor, checked, active, cols, width))
 	}
 	return lines
 }
@@ -227,7 +228,14 @@ func (m model) pickerSkeleton(rows, width int) []string {
 	return lines
 }
 
-func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, refWidth, width int) string {
+// pickerColumns are the widths that line rows up: the widest reference and the
+// widest author.
+type pickerColumns struct {
+	ref    int
+	author int
+}
+
+func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, cols pickerColumns, width int) string {
 	const (
 		barDrift = 0.25
 		lift     = 0.35
@@ -247,7 +255,7 @@ func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, refWi
 	if title == "" {
 		title = "(untitled)"
 	}
-	left := bar + " " + mark + "  " + pad(m.prRef(s.PullRequest, refColor), refWidth) + "  " + tint(titleColor, title)
+	left := bar + " " + mark + "  " + pad(m.prRef(s.PullRequest, refColor), cols.ref) + "  " + tint(titleColor, title)
 
 	var tags []string
 	if active {
@@ -256,8 +264,8 @@ func (m model) pickerRow(s trigger.Summary, focused, checked, active bool, refWi
 	if s.Draft() {
 		tags = append(tags, tint(amber, "DRAFT"))
 	}
-	if s.Author() != "" {
-		tags = append(tags, tint(slate500, "@"+s.Author()))
+	if cols.author > 0 {
+		tags = append(tags, pad(author(s.Author(), 0), cols.author))
 	}
 	if !s.UpdatedAt().IsZero() {
 		age := formatRelativeAge(m.now, s.UpdatedAt())

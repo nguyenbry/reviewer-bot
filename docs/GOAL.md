@@ -70,7 +70,7 @@ A task is kicked off for a triggered PR and runs one local process per prompt fi
 - It redraws every 80 ms while something is moving and every 200 ms when idle. The sky's background always keeps the idle pace, because every changed cell has to be written to the terminal.
 - Fades sink into the terminal's own background color, which the TUI asks for at startup.
 - Reviews are grouped as running, queued, then finished. A finished task folds into one row and glows for two seconds; failed runs keep their error. GitHub errors show in a banner until a check succeeds.
-- Pull request titles come from GitHub, so `PullRequest.WithTitle` turns control characters into spaces before they reach the terminal.
+- Pull request titles and authors come from GitHub, so `PullRequest.WithTitle` and `PullRequest.WithAuthor` turn control characters into spaces before they reach the terminal. Each task row shows its author's badge, and a finished row shows when the task started, on a 12-hour clock.
 - Interactive PR picker (`p`): fetches the latest 20 open PRs across watched repos via `Poller.ListRecent` without mutating poller state, lets you multi-select with `space` (or `a` for all/none), and submits the selection on `enter` into `Loop.Enqueue` so the normal FIFO queue, `MAX_CONCURRENCY` cap, and active idempotency deduplication apply.
 
 ### Ephemeral Trailing Output per Running Task

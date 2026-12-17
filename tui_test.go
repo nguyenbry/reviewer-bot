@@ -93,6 +93,9 @@ func (s *batchSource) Poll(_ context.Context) ([]trigger.PullRequest, error) {
 	return prs, nil
 }
 
+// testAuthors open the test pull requests in turn.
+var testAuthors = []string{"maya", "theo"}
+
 func testPRs(t *testing.T, titles ...string) []trigger.PullRequest {
 	t.Helper()
 	repo, err := trigger.ParseRepo("acme/app")
@@ -105,7 +108,7 @@ func testPRs(t *testing.T, titles ...string) []trigger.PullRequest {
 		if err != nil {
 			t.Fatalf("NewPullRequest: %v", err)
 		}
-		prs = append(prs, pr.WithTitle(title))
+		prs = append(prs, pr.WithTitle(title).WithAuthor(testAuthors[i%len(testAuthors)]))
 	}
 	return prs
 }
@@ -434,6 +437,50 @@ func TestFinishedTaskGlowsThenSettles(t *testing.T) {
 	wantRow(t, r.panel("Reviews"), 0, "✓ #101  Done", "5m ago")
 }
 
+func TestTaskRowsShowWhoOpenedThem(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 40)
+	long := strings.Repeat("Move the upload worker ", 8)
+	r.play(testPRs(t, "Running", long, "Waiting"), 2, []loop.Runner{
+		streamingRunner{model: "gpt-6.3-astra", lines: []string{"busy"}, release: nil},
+	}, func(tasks []loop.Task) bool {
+		return tasks[1].Status() == loop.StatusRunning && tasks[2].Status() == loop.StatusPending
+	})
+	r.skip(time.Second) // titles settle out of static
+
+	panel := strings.Join(r.panel("Reviews"), "\n")
+	for _, want := range []string{
+		"#101  Running  ▐M▌ maya",
+		"…  ▐T▌ theo", // a long title gives way to its author
+		"#103  Waiting  ▐M▌ maya",
+	} {
+		if !strings.Contains(panel, want) {
+			t.Errorf("Reviews panel has no %q:\n%s", want, panel)
+		}
+	}
+}
+
+func TestFinishedTaskShowsWhenItStarted(t *testing.T) {
+	t.Parallel()
+
+	done := func(tasks []loop.Task) bool { return tasks[0].Status() == loop.StatusSuccess }
+	runners := []loop.Runner{staticErrRunner{model: "gpt-6.3-astra", err: nil}}
+
+	r := newRig(t, 120, 40)
+	r.play(testPRs(t, "Done"), 1, runners, done)
+	r.skip(time.Hour)
+	clock := r.m.tasks[0].StartedAt().Local().Format("3:04 PM")
+	wantRow(t, r.panel("Reviews"), 0, "✓ #101  Done  ▐M▌ maya", clock+"  1h ago")
+
+	// A narrow panel keeps the age and drops the clock.
+	narrow := newRig(t, 70, 30)
+	narrow.play(testPRs(t, "Done"), 1, runners, done)
+	if row := narrow.panel("Reviews")[0]; strings.Contains(row, clock) || !strings.HasSuffix(row, "now") {
+		t.Errorf("narrow row = %q, want the age without the clock", row)
+	}
+}
+
 func TestGitHubChecksCountDownAndReportOutages(t *testing.T) {
 	t.Parallel()
 
@@ -688,7 +735,11 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 		if prErr != nil {
 			t.Fatalf("NewPullRequest: %v", prErr)
 		}
-		return trigger.NewSummary(pr.WithTitle(title).WithAuthor("alice"), draft, now.Add(-15*time.Minute))
+		author := map[int]string{102: "bo"}[num]
+		if author == "" {
+			author = "alice"
+		}
+		return trigger.NewSummary(pr.WithTitle(title).WithAuthor(author), draft, now.Add(-15*time.Minute))
 	}
 
 	summaries := []trigger.Summary{
@@ -725,7 +776,16 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 	update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
 
 	pickerView := strings.Join(r.lines(), "\n")
-	for _, want := range []string{"Pick Pull Requests", "2 selected", "#103", "Add picker overlay", "#102", "DRAFT", "#101", "review 2", "@alice", "15m"} {
+	badges := map[int]bool{}
+	for _, row := range r.panel("Pick Pull Requests") {
+		if before, _, ok := strings.Cut(row, "▐"); ok {
+			badges[ansi.StringWidth(before)] = true
+		}
+	}
+	if len(badges) != 1 {
+		t.Errorf("author badges start in columns %v, want one column", badges)
+	}
+	for _, want := range []string{"Pick Pull Requests", "2 selected", "#103", "Add picker overlay", "#102", "DRAFT", "#101", "review 2", "▐A▌ alice", "15m"} {
 		if !strings.Contains(pickerView, want) {
 			t.Errorf("picker view missing %q:\n%s", want, pickerView)
 		}

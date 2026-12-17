@@ -2,7 +2,7 @@
 
 A local Go terminal UI (TUI) that watches GitHub repositories for pull requests becoming ready for review, queues them with bounded concurrency, and dispatches reviews across your installed AI CLIs (`agy`, `claude`, `codex`) with a live, animated dashboard.
 
-![Two pull requests under review, each with two prompts](docs/dashboard.png)
+![A review in progress above finished ones, each showing who opened it and when its review started](docs/dashboard.png)
 
 See it for yourself with made-up pull requests. No tokens, CLIs or setup needed:
 
@@ -102,6 +102,7 @@ Both runs work on the same pull request at the same time, so have each prompt as
 ![The idle screen, waiting for pull requests](docs/idle.png)
 
 - **Reviews** lists running tasks first, then queued ones, then finished ones with the latest on top. Finished tasks fold into one row, and failed runs keep their error. The bar shows how much of `TASK_TIMEOUT_SECONDS` is used.
+- Every pull request shows who opened it, with a badge in that person's own color. A finished review also shows the time it started, such as `3:42 PM`, next to how long ago it finished.
 - **Activity** is a short feed of what just happened.
 - **Models** shows each model's share of the picks, its results, and its average time. It appears when the terminal is at least 124 columns wide.
 - Each running CLI has a **pulse** on the right: how much it printed over the last 27 seconds. When it prints nothing for that long, the pulse turns into `quiet 45s`, so a stuck CLI is easy to spot.

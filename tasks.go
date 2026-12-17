@@ -159,7 +159,8 @@ func (m model) runningCard(t loop.Task, width int, budget *outputBudget) []strin
 		right = m.timeoutBar(t) + " " + right
 	}
 	title := decode(oneLine(t.PR().Title()), m.arrived(t), m.seconds())
-	lines := []string{spread(tint(sky, m.spinner(t.ID()))+" "+m.prRef(t.PR(), white)+"  "+tint(slate200, title), right, width)}
+	head := tint(sky, m.spinner(t.ID())) + " " + m.prRef(t.PR(), white) + "  " + tint(slate200, title)
+	lines := []string{spread(byline(head, t.PR(), 0, width-visibleWidth(right)-1), right, width)}
 
 	runs := t.Runs()
 	modelWidth, promptWidth := 0, 0
@@ -251,7 +252,8 @@ func (m model) queuedRow(t loop.Task, width int) string {
 		waited += " " + age
 	}
 	right := modelGlyphs(t) + "  " + tint(slate500, waited)
-	return spread(tint(amber, "◷")+" "+m.prLabel(t.PR(), slate200, slate400), right, width)
+	mark := tint(amber, "◷") + " "
+	return spread(mark+m.prLabel(t.PR(), slate200, slate400, 0, width-visibleWidth(mark)-visibleWidth(right)-1), right, width)
 }
 
 // finishedRows draws a finished task as one quiet row that glows when it is
@@ -266,8 +268,10 @@ func (m model) finishedRows(t loop.Task, width int) []string {
 	}
 	right := modelGlyphs(t) +
 		strings.Repeat(" ", max(1, tookWidth-visibleWidth(took))) + took +
+		m.startClock(t, width) +
 		tint(slate600, strings.Repeat(" ", max(1, agoWidth-visibleWidth(ago)))+ago)
-	left := tint(c, statusMark(t.Status())) + " " + m.prLabel(t.PR(), slate400.mix(c, glow), slate500.mix(white, glow))
+	mark := tint(c, statusMark(t.Status())) + " "
+	left := mark + m.prLabel(t.PR(), slate400.mix(c, glow), slate500.mix(white, glow), 1-glow, width-visibleWidth(mark)-visibleWidth(right)-1)
 	if room := width - visibleWidth(left) - visibleWidth(right) - sparkleGap; glow > 0 && t.Status() == loop.StatusSuccess && room > 0 {
 		left += "  " + sparkle(room, c, glow, t.ID(), m.seconds())
 	}
@@ -282,6 +286,16 @@ func (m model) finishedRows(t loop.Task, width int) []string {
 		lines = append(lines, fit(row+"  "+tint(rose, m.breaking(run)), width))
 	}
 	return lines
+}
+
+// startClock is the time of day a finished task started, on a 12-hour clock,
+// when the row is wide enough to show it.
+func (m model) startClock(t loop.Task, width int) string {
+	if width < timeoutBarMin || t.StartedAt().IsZero() {
+		return ""
+	}
+	clock, half, _ := strings.Cut(t.StartedAt().Local().Format("3:04 PM"), " ")
+	return blank(clockWidth-len(clock)-len(half)-1) + tint(slate400, clock) + " " + tint(slate600, half)
 }
 
 // arrived is how far a task that just started is through appearing.

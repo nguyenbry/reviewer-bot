@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"image/color"
 	"math"
 	"slices"
@@ -231,6 +232,23 @@ func lookOf(model string) modelLook {
 	default:
 		return modelLook{glyph: "•", color: slate400}
 	}
+}
+
+// authorColors tell people apart. None of them is a status or model color.
+var authorColors = [...]rgb{
+	{r: 244, g: 114, b: 182}, // pink
+	{r: 163, g: 230, b: 53},  // lime
+	{r: 129, g: 140, b: 248}, // indigo
+	{r: 253, g: 230, b: 138}, // lemon
+	{r: 165, g: 243, b: 252}, // ice
+	{r: 214, g: 180, b: 140}, // sand
+}
+
+// authorColor gives each login its own color, the same one every time.
+func authorColor(login string) rgb {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.ToLower(login)))
+	return authorColors[h.Sum64()%uint64(len(authorColors))]
 }
 
 func visibleWidth(s string) int { return ansi.StringWidth(s) }

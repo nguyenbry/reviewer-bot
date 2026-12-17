@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -39,6 +41,7 @@ const (
 
 	maxSlotDots     = 10
 	tookWidth       = 7
+	clockWidth      = 10 // "  12:59 PM"
 	agoWidth        = 8
 	timeoutBarWidth = 18
 	timeoutBarMin   = 72
@@ -460,8 +463,39 @@ func (m model) prRef(pr trigger.PullRequest, c rgb) string {
 	return link(pr.URL(), bold(tint(c, ref)))
 }
 
-func (m model) prLabel(pr trigger.PullRequest, ref, title rgb) string {
-	return m.prRef(pr, ref) + "  " + tint(title, oneLine(pr.Title()))
+// prLabel names a pull request with its title and author in room columns.
+func (m model) prLabel(pr trigger.PullRequest, ref, title rgb, quiet float64, room int) string {
+	return byline(m.prRef(pr, ref)+"  "+tint(title, oneLine(pr.Title())), pr, quiet, room)
+}
+
+// byline ends head with who opened pr, in room columns. head gives way first,
+// so the author keeps their place.
+func byline(head string, pr trigger.PullRequest, quiet float64, room int) string {
+	const (
+		gap     = 2
+		minHead = 24
+	)
+	by := author(pr.Author(), quiet)
+	if by == "" || room-visibleWidth(by)-gap < minHead {
+		return fit(head, room)
+	}
+	return fit(head, room-visibleWidth(by)-gap) + blank(gap) + by
+}
+
+// author draws a login after a round badge with its initial, all in the
+// person's own color. quiet, from 0 to 1, fades it toward gray.
+func author(login string, quiet float64) string {
+	const (
+		fade = 0.35
+		soft = 0.35
+	)
+	if login == "" {
+		return ""
+	}
+	c := authorColor(login).mix(slate500, quiet*fade)
+	initial, _ := utf8.DecodeRuneInString(login)
+	badge := tint(c, "▐") + onBackground(c, bold(tint(ink, string(unicode.ToUpper(initial))))) + tint(c, "▌")
+	return badge + " " + tint(c.mix(slate200, soft), login)
 }
 
 // formatTook shows whole seconds, so a running timer doesn't flicker.
