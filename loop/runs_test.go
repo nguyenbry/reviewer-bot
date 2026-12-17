@@ -167,6 +167,13 @@ func TestLoopRunsEveryPromptInOneSlot(t *testing.T) {
 	if runs[0].Model() != "model-a" || runs[1].Model() != "model-b" {
 		t.Fatalf("models = %s, %s, want a separate pick per run", runs[0].Model(), runs[1].Model())
 	}
+	earliest := runs[0].StartedAt()
+	if runs[1].StartedAt().Before(earliest) {
+		earliest = runs[1].StartedAt()
+	}
+	if earliest.IsZero() || !task.StartedAt().Equal(earliest) || task.StartedAt().After(task.FinishedAt()) {
+		t.Fatalf("task started %v and finished %v, want the earliest run start %v", task.StartedAt(), task.FinishedAt(), earliest)
+	}
 
 	// The freed slot goes to PR 2, whose picks landed on the same model.
 	receive(t, started, "PR 2 first run")
