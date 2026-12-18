@@ -21,6 +21,7 @@ import (
 
 	"github.com/nguyenbry/reviewer-bot/daemon"
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/task"
@@ -266,6 +267,10 @@ func runDaemonMode(socketOverride, logFilePath string) error {
 		})
 	}
 	workDir, _ := os.Getwd()
+	notifier := notify.NewDispatcher(nil, cfg.notifications, func(notifyErr error) {
+		logger.Warn("desktop notification failed", "err", notifyErr)
+	})
+	defer notifier.Close()
 
 	srv, err := daemon.NewServer(daemon.ServerConfig{
 		DaemonID:        daemonID,
@@ -288,6 +293,7 @@ func runDaemonMode(socketOverride, logFilePath string) error {
 		InitialTasks:    initialTasks,
 		InitialNextID:   initialNextID,
 		Reconciled:      reconciled,
+		Notifier:        notifier,
 		Logger:          logger,
 	})
 	if err != nil {
@@ -601,25 +607,27 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 	}
 
 	m := newModel(modelConfig{
-		loadPRPage:         loadPRPage,
-		enqueuePRs:         enqueuePRs,
-		killTasks:          killTasks,
-		answerQuestion:     answerQuestion,
-		deleteTasks:        deleteTasks,
-		stopDaemon:         nil,
-		initialTasks:       s.initialTasks,
-		initialQuestions:   nil,
-		initialLastPollAt:  time.Time{},
-		initialLastPollErr: nil,
-		daemonInfo:         nil,
-		prompts:            promptNames,
-		shares:             s.router.Shares(),
-		repos:              s.cfg.repos,
-		maxConcur:          s.cfg.maxConcurrency,
-		taskTimeout:        s.cfg.taskTimeout,
-		pollInterval:       s.cfg.pollInterval,
-		palette:            s.cfg.palette,
-		clock:              time.Now,
+		loadPRPage:           loadPRPage,
+		enqueuePRs:           enqueuePRs,
+		killTasks:            killTasks,
+		answerQuestion:       answerQuestion,
+		deleteTasks:          deleteTasks,
+		setNotifications:     nil,
+		stopDaemon:           nil,
+		initialTasks:         s.initialTasks,
+		initialQuestions:     nil,
+		initialLastPollAt:    time.Time{},
+		initialLastPollErr:   nil,
+		initialNotifications: s.cfg.notifications,
+		daemonInfo:           nil,
+		prompts:              promptNames,
+		shares:               s.router.Shares(),
+		repos:                s.cfg.repos,
+		maxConcur:            s.cfg.maxConcurrency,
+		taskTimeout:          s.cfg.taskTimeout,
+		pollInterval:         s.cfg.pollInterval,
+		palette:              s.cfg.palette,
+		clock:                time.Now,
 	})
 
 	for _, skipped := range s.skipped {

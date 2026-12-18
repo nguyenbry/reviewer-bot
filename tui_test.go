@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
@@ -135,13 +136,15 @@ func newRig(t *testing.T, width, height int) *rig {
 		deleteTasks: func(ids []uint64) tea.Cmd {
 			return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: int64(len(ids)), err: nil} }
 		},
-		stopDaemon:         nil,
-		initialTasks:       nil,
-		initialQuestions:   nil,
-		initialLastPollAt:  time.Time{},
-		initialLastPollErr: nil,
-		daemonInfo:         nil,
-		prompts:            []string{"claude.md"},
+		setNotifications:     nil,
+		stopDaemon:           nil,
+		initialTasks:         nil,
+		initialQuestions:     nil,
+		initialLastPollAt:    time.Time{},
+		initialLastPollErr:   nil,
+		initialNotifications: notify.ModeOn,
+		daemonInfo:           nil,
+		prompts:              []string{"claude.md"},
 		shares: []loop.Share{
 			{Model: "gemini-4-neon-xhigh", Weight: 2, Total: 4},
 			{Model: "claude-opus-5-5", Weight: 1, Total: 4},
@@ -1160,13 +1163,15 @@ func TestInitialTasksPopulateReviewsAndModelsOnStartup(t *testing.T) {
 		deleteTasks: func(ids []uint64) tea.Cmd {
 			return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: int64(len(ids)), err: nil} }
 		},
-		stopDaemon:         nil,
-		initialTasks:       initial,
-		initialQuestions:   nil,
-		initialLastPollAt:  time.Time{},
-		initialLastPollErr: nil,
-		daemonInfo:         nil,
-		prompts:            []string{"review.md"},
+		setNotifications:     nil,
+		stopDaemon:           nil,
+		initialTasks:         initial,
+		initialQuestions:     nil,
+		initialLastPollAt:    time.Time{},
+		initialLastPollErr:   nil,
+		initialNotifications: notify.ModeOn,
+		daemonInfo:           nil,
+		prompts:              []string{"review.md"},
 		shares: []loop.Share{
 			{Model: "gemini-4-neon-xhigh", Weight: 2, Total: 4},
 			{Model: "claude-opus-5-5", Weight: 1, Total: 4},
@@ -1725,5 +1730,53 @@ func TestPickerPromptSelectionCyclesAndTogglesBeforeEnqueue(t *testing.T) {
 	cmd3()
 	if len(calls) != 3 || calls[2].prompts != nil {
 		t.Fatalf("third enqueue = %+v, want nil (all prompts)", calls[2])
+	}
+}
+
+func TestNotificationToggleCyclesModesAndSyncs(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 30)
+	var sent []notify.Mode
+	r.m.setNotifications = func(mode notify.Mode) tea.Cmd {
+		return func() tea.Msg {
+			sent = append(sent, mode)
+			return nil
+		}
+	}
+
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "alerts") {
+		t.Fatalf("footer missing alerts hint:\n%s", view)
+	}
+
+	// m -> silent -> off -> on
+	for _, want := range []struct {
+		mode  notify.Mode
+		label string
+	}{
+		{notify.ModeSilent, "silent"},
+		{notify.ModeOff, "muted"},
+		{notify.ModeOn, "alerts"},
+	} {
+		cmd := r.press("m")
+		if cmd == nil {
+			t.Fatalf("expected setNotifications cmd for %v", want.mode)
+		}
+		cmd()
+		if r.m.notifications != want.mode {
+			t.Fatalf("notifications = %v, want %v", r.m.notifications, want.mode)
+		}
+		if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, want.label) {
+			t.Errorf("footer missing %q after toggling to %v:\n%s", want.label, want.mode, view)
+		}
+	}
+	if !slices.Equal(sent, []notify.Mode{notify.ModeSilent, notify.ModeOff, notify.ModeOn}) {
+		t.Fatalf("sent notification modes = %v, want [silent off on]", sent)
+	}
+
+	// Remote broadcast updates local state.
+	r.send(notificationsChangedMsg{mode: notify.ModeOff})
+	if r.m.notifications != notify.ModeOff {
+		t.Fatalf("after broadcast: notifications = %v, want off", r.m.notifications)
 	}
 }

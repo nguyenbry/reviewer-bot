@@ -21,6 +21,7 @@ go run . --demo
 - **Interactive bot questions & approvals (`i`)** — `agy` (`agy acp --stdio`) and `claude` (`--input-format stream-json --permission-prompts host`) can pause mid-run to ask questions or request command approval (such as posting a GitHub review under a sandboxed Workspace admin policy). Pending requests appear as an amber waiting banner/chip on the dashboard; press `i` to approve/deny (`y`/`n`), choose numbered options (`1`–`9`), or type a custom reply (`c`).
 - **Interactive PR picker (`p`)** — lists all PRs (open, draft, merged, closed) in descending PR-number order, paginating seamlessly as you press `↓` with optimistic next-page prefetching near the bottom of the list. When multiple prompts are configured, lets you choose all prompts (default) or any individual prompt (`tab` to cycle presets, `1`–`9` to toggle).
 - **Background daemon + reattachable TUI** — separates the long-lived backend (`daemon/`) from the Bubble Tea TUI frontend over a local Unix domain socket. Running `go run .` attaches to an existing daemon (restoring running tasks, trailing output, and pending `i` questions) or auto-starts one detached. Press `q` to either **detach** (`d`, keeping reviews and polling running) or **stop & kill** (`x`). If a daemon crashes or your machine reboots, Postgres tracks live run state + verified `(pid, proc_start_time)` so startup safely terminates any orphaned subprocesses and marks interrupted runs clearly as `lost`.
+- **Native macOS notifications (`m`)** — the daemon dispatches native Notification Center alerts with subtle system sounds (respecting Focus / Do Not Disturb) when a bot needs interactive input (`Ping`), a review finishes (`Glass`), a review fails (`Basso`, skipping user-initiated kills), lost runs are recovered after a crash, or GitHub polling enters an outage — even while the TUI is detached. Configure `NOTIFICATIONS=on|silent|off` in `.env` or press `m` in the TUI to cycle live.
 - **PostgreSQL history & wipe pane (`d`)** — requires `DATABASE_URL` at startup, probes connectivity, runs embedded `goose` migrations automatically before opening the TUI, persists daemon registrations and live review lifecycles via `pgx/v5` + `sqlc` so the **Reviews**, **Models**, and **Sky** views repopulate across restarts, and provides a multi-select **Wipe Review History** pane (`d`) for bookkeeping cleanup.
 
 ## Supported CLIs
@@ -89,6 +90,9 @@ Both runs work on the same pull request at the same time, so have each prompt as
 
    # Optional color theme (defaults to aurora).
    # THEME=ember
+
+   # Optional macOS desktop notifications: on (default), silent, or off.
+   # NOTIFICATIONS=on
    ```
 
 3. **Customize `prompts/claude.md`** with your review instructions. Keep `{{repo}}` where the repository name belongs. To signal an unrecoverable review failure on a zero exit code, instruct the model to begin its final response with `ERROR: <reason>`.
@@ -140,6 +144,7 @@ The colors are made for a dark terminal with 24-bit color.
 - `i` — open the **Bot Questions** inbox to approve pending tool requests or answer bot questions
 - `x` — open the **Kill Running Tasks** pane to select and terminate individual running tasks (and their subprocess trees)
 - `d` — open the **Wipe Review History** pane to select and delete saved review rows
+- `m` — cycle macOS desktop notifications (`on` → `silent` → `off`), synced live to the daemon
 - `z` — show the sky; press it again (or `esc`) to come back
 - `t` — switch to the next theme, here or on the sky screen
 - `q` — open the **Leave reviewer-bot** modal (`d` to detach and keep the daemon/reviews running, `x` to stop the daemon and kill running task trees, `esc` to cancel)

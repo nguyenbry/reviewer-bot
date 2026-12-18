@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -82,6 +83,27 @@ func TestLoadConfigTheme(t *testing.T) {
 		}
 		if cfg.palette.name != want {
 			t.Errorf("THEME=%q: palette = %s, want %s", raw, cfg.palette.name, want)
+		}
+	}
+}
+
+func TestLoadConfigNotifications(t *testing.T) {
+	t.Parallel()
+
+	for raw, want := range map[string]notify.Mode{
+		"":       notify.ModeOn,
+		"on":     notify.ModeOn,
+		"silent": notify.ModeSilent,
+		"off":    notify.ModeOff,
+	} {
+		env := fullTestEnv()
+		env["NOTIFICATIONS"] = raw
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("NOTIFICATIONS=%q: loadConfig() error = %v", raw, err)
+		}
+		if cfg.notifications != want {
+			t.Errorf("NOTIFICATIONS=%q: notifications = %v, want %v", raw, cfg.notifications, want)
 		}
 	}
 }
@@ -212,6 +234,11 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 			name:  "unknown theme",
 			patch: map[string]string{"THEME": "beige"},
 			want:  errUnknownTheme,
+		},
+		{
+			name:  "unknown notifications mode",
+			patch: map[string]string{"NOTIFICATIONS": "verbose"},
+			want:  notify.ErrUnknownMode,
 		},
 		{
 			name: "all models disabled",

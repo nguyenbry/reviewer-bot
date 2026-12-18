@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/trigger"
@@ -159,6 +160,7 @@ func TestDaemonDetachReattachMidRunPreservesOutputAndInteractiveQuestion(t *test
 		InitialTasks:    nil,
 		InitialNextID:   0,
 		Reconciled:      store.ReconcileReport{},
+		Notifier:        nil,
 		Logger:          nil,
 	})
 	if err != nil {
@@ -352,6 +354,7 @@ func TestDaemonShutdownKillsRunningTasksAndNotifiesSubscribers(t *testing.T) {
 		InitialTasks:    nil,
 		InitialNextID:   0,
 		Reconciled:      store.ReconcileReport{},
+		Notifier:        nil,
 		Logger:          nil,
 	})
 	if err != nil {
@@ -442,6 +445,7 @@ func TestDaemonCleansStaleSocketAndRejectsDuplicateServer(t *testing.T) {
 			InitialTasks:    nil,
 			InitialNextID:   0,
 			Reconciled:      store.ReconcileReport{},
+			Notifier:        nil,
 			Logger:          nil,
 		})
 		if err != nil {
@@ -551,6 +555,7 @@ func TestDaemonEnqueueWithPromptsAndKillSingleRunOverSocket(t *testing.T) {
 		InitialTasks:    nil,
 		InitialNextID:   0,
 		Reconciled:      store.ReconcileReport{},
+		Notifier:        nil,
 		Logger:          nil,
 	})
 	if err != nil {
@@ -671,4 +676,174 @@ func (r *daemonPromptRunner) Model() string { return r.model }
 
 func (r *daemonPromptRunner) Run(ctx context.Context, pr trigger.PullRequest, file prompt.File, _ func(string)) error {
 	return r.fn(ctx, pr, file)
+}
+
+type testNotifySender struct {
+	ch chan notify.Message
+}
+
+func (s *testNotifySender) Send(_ context.Context, msg notify.Message) error {
+	s.ch <- msg
+	return nil
+}
+
+func TestDaemonDispatchesNotificationsAndSyncsModeAcrossClients(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := trigger.ParseRepo("acme/app")
+	prOK, _ := trigger.NewPullRequest(repo, 20)
+	prOK = prOK.WithTitle("Add notifications")
+	prKilled, _ := trigger.NewPullRequest(repo, 21)
+	prKilled = prKilled.WithTitle("Canceled PR")
+
+	killedStarted := make(chan struct{})
+	runner := interactiveStubRunner{
+		model: "gemini-4-neon-xhigh",
+		fn: func(ctx context.Context, pr trigger.PullRequest, _ func(string), ask loop.AskFunc) error {
+			if pr.Number() == 21 {
+				close(killedStarted)
+				<-ctx.Done()
+				return context.Cause(ctx)
+			}
+			_, err := ask(ctx, loop.PromptRequest{
+				Kind:  loop.InteractionQuestion,
+				Title: "Check migrations too?",
+				Body:  "Should I inspect migrations?",
+				Options: []loop.Option{
+					{ID: "yes", Label: "Yes", Description: ""},
+				},
+				AllowFreeText: false,
+			})
+			return err
+		},
+	}
+
+	router, _ := loop.NewWeightedRouter(loop.WeightedOption{Runner: runner, Weight: 1})
+	paths := PathsInDir(t.TempDir(), "test-notifications")
+	sender := &testNotifySender{ch: make(chan notify.Message, 8)}
+	dispatcher := notify.NewDispatcher(sender, notify.ModeOn, nil)
+	defer dispatcher.Close()
+
+	srv, err := NewServer(ServerConfig{
+		DaemonID:        "daemon-notify",
+		SocketPath:      paths.SocketPath,
+		ConfigHash:      "cfg-notify",
+		WorkDir:         t.TempDir(),
+		AdvisoryLockKey: 12,
+		LockHeld:        false,
+		Repos:           []trigger.Repo{repo},
+		Shares:          router.Shares(),
+		MaxConcurrency:  2,
+		TaskTimeout:     30 * time.Second,
+		PollInterval:    time.Hour,
+		Skipped:         nil,
+		Source:          &stubSource{mu: sync.Mutex{}, pages: nil},
+		Lister:          nil,
+		Router:          router,
+		Prompts:         []prompt.File{testPromptFile(t)},
+		Store:           nil,
+		InitialTasks:    nil,
+		InitialNextID:   0,
+		Reconciled:      store.ReconcileReport{},
+		Notifier:        dispatcher,
+		Logger:          nil,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(ctx) }()
+	waitForDaemonSocket(t, paths.SocketPath)
+
+	client := NewClient(paths.SocketPath)
+	sub, err := client.Subscribe(t.Context(), "cfg-notify")
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+	if sub.Snapshot.Notifications != "on" {
+		t.Fatalf("Snapshot.Notifications = %q, want on", sub.Snapshot.Notifications)
+	}
+
+	// Enqueue PR #20 (asks question -> succeeds) and PR #21 (user kills it -> must NOT notify failure).
+	if err := client.Enqueue(t.Context(), []trigger.PullRequest{prOK, prKilled}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-killedStarted
+
+	// Expect Needs Input notification for PR #20.
+	select {
+	case msg := <-sender.ch:
+		if !strings.Contains(msg.Title, "Needs Input") || msg.Sound != soundQuestion || !strings.Contains(msg.Subtitle, "PR #20") {
+			t.Fatalf("question notification = %+v", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for question notification")
+	}
+
+	// Find question ID & PR #21 task ID from events.
+	var (
+		qid      uint64
+		pr21Task uint64
+	)
+	deadline := time.After(3 * time.Second)
+	for qid == 0 || pr21Task == 0 {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == EventQuestionAsked && ev.Question != nil {
+				qid = ev.Question.ID
+			}
+			if ev.Type == EventTaskUpdated && ev.Task != nil && ev.Task.PR.Number == 21 {
+				pr21Task = ev.Task.ID
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for qid=%d pr21=%d", qid, pr21Task)
+		}
+	}
+
+	// Kill PR #21 and answer PR #20.
+	if err := client.KillTasks(t.Context(), []uint64{pr21Task}); err != nil {
+		t.Fatalf("KillTasks: %v", err)
+	}
+	if err := client.AnswerQuestion(t.Context(), qid, loop.Answer{OptionID: "yes", Text: ""}); err != nil {
+		t.Fatalf("AnswerQuestion: %v", err)
+	}
+
+	// Next notification must be PR #20 Review Complete (PR #21 user-kill must be silent).
+	select {
+	case msg := <-sender.ch:
+		if !strings.Contains(msg.Title, "Review Complete") || msg.Sound != soundSuccess || !strings.Contains(msg.Subtitle, "PR #20") {
+			t.Fatalf("completion notification = %+v", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for completion notification")
+	}
+
+	// Switch live mode to silent via RPC and verify broadcast.
+	if err := client.SetNotifications(t.Context(), notify.ModeSilent); err != nil {
+		t.Fatalf("SetNotifications(silent): %v", err)
+	}
+	sawChange := false
+	changeTimer := time.After(3 * time.Second)
+	for !sawChange {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == EventNotificationsChanged && ev.Notifications == "silent" {
+				sawChange = true
+			}
+		case <-changeTimer:
+			t.Fatal("timed out waiting for notifications_changed event")
+		}
+	}
+	if dispatcher.Mode() != notify.ModeSilent {
+		t.Fatalf("dispatcher.Mode() = %v, want silent", dispatcher.Mode())
+	}
+
+	cancel()
+	if err := <-srvDone; err != nil {
+		t.Fatalf("Server.Run(): %v", err)
+	}
 }

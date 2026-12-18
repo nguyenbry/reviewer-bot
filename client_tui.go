@@ -12,6 +12,7 @@ import (
 
 	"github.com/nguyenbry/reviewer-bot/daemon"
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
@@ -143,18 +144,36 @@ func runRemoteTUI(
 		}
 	}
 
+	setNotifications := func(mode notify.Mode) tea.Cmd {
+		return func() tea.Msg {
+			rpcCtx, cancelRPC := context.WithTimeout(ctx, daemonActionTimeout)
+			defer cancelRPC()
+			if callErr := client.SetNotifications(rpcCtx, mode); callErr != nil {
+				return daemonActionFailedMsg{action: "notifications", err: callErr}
+			}
+			return nil
+		}
+	}
+
+	initialNotifMode, parseErr := notify.ParseMode(snap.Notifications)
+	if parseErr != nil {
+		initialNotifMode = cfg.notifications
+	}
+
 	configMismatch := localHash != "" && snap.ConfigHash != "" && localHash != snap.ConfigHash
 	m := newModel(modelConfig{
-		loadPRPage:         loadPRPage,
-		enqueuePRs:         enqueuePRs,
-		killTasks:          killTasks,
-		answerQuestion:     answerQuestion,
-		deleteTasks:        deleteTasks,
-		stopDaemon:         stopDaemon,
-		initialTasks:       initialTasks,
-		initialQuestions:   initialQuestions,
-		initialLastPollAt:  snap.LastPollAt,
-		initialLastPollErr: initialPollErr,
+		loadPRPage:           loadPRPage,
+		enqueuePRs:           enqueuePRs,
+		killTasks:            killTasks,
+		answerQuestion:       answerQuestion,
+		deleteTasks:          deleteTasks,
+		setNotifications:     setNotifications,
+		stopDaemon:           stopDaemon,
+		initialTasks:         initialTasks,
+		initialQuestions:     initialQuestions,
+		initialLastPollAt:    snap.LastPollAt,
+		initialLastPollErr:   initialPollErr,
+		initialNotifications: initialNotifMode,
 		daemonInfo: &daemonBannerInfo{
 			pid:            snap.PID,
 			startedAt:      snap.StartedAt,
@@ -270,6 +289,10 @@ func sendDaemonEvent(p *tea.Program, ev daemon.EventMessage) {
 		p.Send(remoteTasksDeletedMsg{ids: ev.DeletedIDs})
 	case daemon.EventHistorySaveFailed:
 		p.Send(historySaveFailedMsg{taskID: ev.SaveTaskID, err: store.NewSavedError(ev.SaveErr)})
+	case daemon.EventNotificationsChanged:
+		if mode, err := notify.ParseMode(ev.Notifications); err == nil {
+			p.Send(notificationsChangedMsg{mode: mode})
+		}
 	case daemon.EventDaemonStopping:
 		p.Send(daemonDisconnectedMsg{reason: ev.StopReason, err: nil})
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nguyenbry/reviewer-bot/daemon"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -38,6 +39,7 @@ type appConfig struct {
 	claudeWeight   int
 	codexWeight    int
 	palette        palette
+	notifications  notify.Mode
 }
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
@@ -121,6 +123,11 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		errs = append(errs, fmt.Errorf("THEME: %w", err))
 	}
 
+	notifMode, err := notify.ParseMode(getenv("NOTIFICATIONS"))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("NOTIFICATIONS: %w", err))
+	}
+
 	if err := errors.Join(errs...); err != nil {
 		return appConfig{}, err
 	}
@@ -137,6 +144,7 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		claudeWeight:   claudeWeight,
 		codexWeight:    codexWeight,
 		palette:        theme,
+		notifications:  notifMode,
 	}, nil
 }
 

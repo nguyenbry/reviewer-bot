@@ -17,6 +17,7 @@ import (
 	"charm.land/log/v2"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/task"
@@ -91,6 +92,7 @@ type ServerConfig struct {
 	InitialTasks    []loop.Task
 	InitialNextID   uint64
 	Reconciled      store.ReconcileReport
+	Notifier        *notify.Dispatcher
 	Logger          *log.Logger
 }
 
@@ -267,6 +269,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}()
 
 	s.logInfo("daemon listening", "daemon_id", s.cfg.DaemonID, "pid", os.Getpid(), "socket", s.cfg.SocketPath)
+	s.notifyReconciled()
 
 	var sig shutdownSignal
 	select {
@@ -409,6 +412,8 @@ func (s *Server) serveConn(conn net.Conn) {
 		s.handleAnswerQuestion(conn, req)
 	case reqDeleteTasks:
 		s.handleDeleteTasks(conn, req)
+	case reqSetNotifications:
+		s.handleSetNotifications(conn, req)
 	case reqShutdown:
 		s.handleShutdownRPC(conn, req)
 	default:
@@ -616,6 +621,35 @@ func (s *Server) handleDeleteTasks(conn net.Conn, req Request) {
 	})
 }
 
+func (s *Server) handleSetNotifications(conn net.Conn, req Request) {
+	mode, err := notify.ParseMode(req.Notifications)
+	if err != nil {
+		s.writeResponse(conn, errorResponse(err))
+		return
+	}
+	if s.cfg.Notifier != nil {
+		s.cfg.Notifier.SetMode(mode)
+	}
+	s.mu.Lock()
+	s.broadcastLocked(EventMessage{
+		Type:          EventNotificationsChanged,
+		Task:          nil,
+		PR:            nil,
+		Question:      nil,
+		QuestionID:    0,
+		PollErr:       "",
+		PollAt:        time.Time{},
+		Eligible:      0,
+		DeletedIDs:    nil,
+		SaveTaskID:    0,
+		SaveErr:       "",
+		Notifications: mode.String(),
+		StopReason:    "",
+	})
+	s.mu.Unlock()
+	s.writeResponse(conn, okResponse())
+}
+
 func (s *Server) handleShutdownRPC(conn net.Conn, req Request) {
 	s.requestShutdown(req.KillRunning, "stopped by client")
 	select {
@@ -671,18 +705,19 @@ func (s *Server) broadcastStopping(reason string) {
 	defer s.mu.Unlock()
 	s.stopping = true
 	ev := EventMessage{
-		Type:       EventDaemonStopping,
-		Task:       nil,
-		PR:         nil,
-		Question:   nil,
-		QuestionID: 0,
-		PollErr:    "",
-		PollAt:     time.Time{},
-		Eligible:   0,
-		DeletedIDs: nil,
-		SaveTaskID: 0,
-		SaveErr:    "",
-		StopReason: reason,
+		Type:          EventDaemonStopping,
+		Task:          nil,
+		PR:            nil,
+		Question:      nil,
+		QuestionID:    0,
+		PollErr:       "",
+		PollAt:        time.Time{},
+		Eligible:      0,
+		DeletedIDs:    nil,
+		SaveTaskID:    0,
+		SaveErr:       "",
+		Notifications: "",
+		StopReason:    reason,
 	}
 	for id, ch := range s.subscribers {
 		select {
@@ -716,18 +751,19 @@ func (s *Server) dropTasksAndBroadcast(ids []uint64) {
 	s.tasks = kept
 	s.taskIndex = index
 	s.broadcastLocked(EventMessage{
-		Type:       EventTasksDeleted,
-		Task:       nil,
-		PR:         nil,
-		Question:   nil,
-		QuestionID: 0,
-		PollErr:    "",
-		PollAt:     time.Time{},
-		Eligible:   0,
-		DeletedIDs: slices.Clone(ids),
-		SaveTaskID: 0,
-		SaveErr:    "",
-		StopReason: "",
+		Type:          EventTasksDeleted,
+		Task:          nil,
+		PR:            nil,
+		Question:      nil,
+		QuestionID:    0,
+		PollErr:       "",
+		PollAt:        time.Time{},
+		Eligible:      0,
+		DeletedIDs:    slices.Clone(ids),
+		SaveTaskID:    0,
+		SaveErr:       "",
+		Notifications: "",
+		StopReason:    "",
 	})
 	s.mu.Unlock()
 }
@@ -748,20 +784,22 @@ func (s *Server) handleLoopEvent(ev loop.Event) {
 		}
 		dto := TaskToDTO(e.Task)
 		s.broadcastLocked(EventMessage{
-			Type:       EventTaskUpdated,
-			Task:       &dto,
-			PR:         nil,
-			Question:   nil,
-			QuestionID: 0,
-			PollErr:    "",
-			PollAt:     time.Time{},
-			Eligible:   0,
-			DeletedIDs: nil,
-			SaveTaskID: 0,
-			SaveErr:    "",
-			StopReason: "",
+			Type:          EventTaskUpdated,
+			Task:          &dto,
+			PR:            nil,
+			Question:      nil,
+			QuestionID:    0,
+			PollErr:       "",
+			PollAt:        time.Time{},
+			Eligible:      0,
+			DeletedIDs:    nil,
+			SaveTaskID:    0,
+			SaveErr:       "",
+			Notifications: "",
+			StopReason:    "",
 		})
 		s.mu.Unlock()
+		s.notifyTaskFinished(before, existed, e.Task)
 
 		if s.opCh != nil && shouldPersistTask(before, existed, e.Task) {
 			snap := e.Task
@@ -792,18 +830,19 @@ func (s *Server) handleLoopEvent(ev loop.Event) {
 		dto := PRToDTO(e.PR)
 		s.mu.Lock()
 		s.broadcastLocked(EventMessage{
-			Type:       EventTaskSkipped,
-			Task:       nil,
-			PR:         &dto,
-			Question:   nil,
-			QuestionID: 0,
-			PollErr:    "",
-			PollAt:     time.Time{},
-			Eligible:   0,
-			DeletedIDs: nil,
-			SaveTaskID: 0,
-			SaveErr:    "",
-			StopReason: "",
+			Type:          EventTaskSkipped,
+			Task:          nil,
+			PR:            &dto,
+			Question:      nil,
+			QuestionID:    0,
+			PollErr:       "",
+			PollAt:        time.Time{},
+			Eligible:      0,
+			DeletedIDs:    nil,
+			SaveTaskID:    0,
+			SaveErr:       "",
+			Notifications: "",
+			StopReason:    "",
 		})
 		s.mu.Unlock()
 
@@ -812,20 +851,22 @@ func (s *Server) handleLoopEvent(ev loop.Event) {
 		s.mu.Lock()
 		s.questions = append(s.questions, e.Question)
 		s.broadcastLocked(EventMessage{
-			Type:       EventQuestionAsked,
-			Task:       nil,
-			PR:         nil,
-			Question:   &dto,
-			QuestionID: 0,
-			PollErr:    "",
-			PollAt:     time.Time{},
-			Eligible:   0,
-			DeletedIDs: nil,
-			SaveTaskID: 0,
-			SaveErr:    "",
-			StopReason: "",
+			Type:          EventQuestionAsked,
+			Task:          nil,
+			PR:            nil,
+			Question:      &dto,
+			QuestionID:    0,
+			PollErr:       "",
+			PollAt:        time.Time{},
+			Eligible:      0,
+			DeletedIDs:    nil,
+			SaveTaskID:    0,
+			SaveErr:       "",
+			Notifications: "",
+			StopReason:    "",
 		})
 		s.mu.Unlock()
+		s.notifyQuestion(e.Question)
 
 	case loop.QuestionResolvedEvent:
 		s.mu.Lock()
@@ -837,18 +878,19 @@ func (s *Server) handleLoopEvent(ev loop.Event) {
 		}
 		s.questions = kept
 		s.broadcastLocked(EventMessage{
-			Type:       EventQuestionResolved,
-			Task:       nil,
-			PR:         nil,
-			Question:   nil,
-			QuestionID: e.ID,
-			PollErr:    "",
-			PollAt:     time.Time{},
-			Eligible:   0,
-			DeletedIDs: nil,
-			SaveTaskID: 0,
-			SaveErr:    "",
-			StopReason: "",
+			Type:          EventQuestionResolved,
+			Task:          nil,
+			PR:            nil,
+			Question:      nil,
+			QuestionID:    e.ID,
+			PollErr:       "",
+			PollAt:        time.Time{},
+			Eligible:      0,
+			DeletedIDs:    nil,
+			SaveTaskID:    0,
+			SaveErr:       "",
+			Notifications: "",
+			StopReason:    "",
 		})
 		s.mu.Unlock()
 
@@ -859,23 +901,28 @@ func (s *Server) handleLoopEvent(ev loop.Event) {
 			errText = e.Err.Error()
 		}
 		s.mu.Lock()
+		wasHealthy := s.lastPollErr == ""
 		s.lastPollAt = now
 		s.lastPollErr = errText
 		s.broadcastLocked(EventMessage{
-			Type:       EventPollFailed,
-			Task:       nil,
-			PR:         nil,
-			Question:   nil,
-			QuestionID: 0,
-			PollErr:    errText,
-			PollAt:     now,
-			Eligible:   0,
-			DeletedIDs: nil,
-			SaveTaskID: 0,
-			SaveErr:    "",
-			StopReason: "",
+			Type:          EventPollFailed,
+			Task:          nil,
+			PR:            nil,
+			Question:      nil,
+			QuestionID:    0,
+			PollErr:       errText,
+			PollAt:        now,
+			Eligible:      0,
+			DeletedIDs:    nil,
+			SaveTaskID:    0,
+			SaveErr:       "",
+			Notifications: "",
+			StopReason:    "",
 		})
 		s.mu.Unlock()
+		if wasHealthy {
+			s.notifyPollOutage(errText)
+		}
 
 	case loop.PollSucceededEvent:
 		now := time.Now().UTC()
@@ -883,18 +930,19 @@ func (s *Server) handleLoopEvent(ev loop.Event) {
 		s.lastPollAt = now
 		s.lastPollErr = ""
 		s.broadcastLocked(EventMessage{
-			Type:       EventPollSucceeded,
-			Task:       nil,
-			PR:         nil,
-			Question:   nil,
-			QuestionID: 0,
-			PollErr:    "",
-			PollAt:     now,
-			Eligible:   e.Eligible,
-			DeletedIDs: nil,
-			SaveTaskID: 0,
-			SaveErr:    "",
-			StopReason: "",
+			Type:          EventPollSucceeded,
+			Task:          nil,
+			PR:            nil,
+			Question:      nil,
+			QuestionID:    0,
+			PollErr:       "",
+			PollAt:        now,
+			Eligible:      e.Eligible,
+			DeletedIDs:    nil,
+			SaveTaskID:    0,
+			SaveErr:       "",
+			Notifications: "",
+			StopReason:    "",
 		})
 		s.mu.Unlock()
 	}
@@ -927,18 +975,19 @@ func (s *Server) persistWorker(stop <-chan struct{}, done chan<- struct{}) {
 				s.logError("save task failed", "task_id", op.save.ID(), "err", err)
 				s.mu.Lock()
 				s.broadcastLocked(EventMessage{
-					Type:       EventHistorySaveFailed,
-					Task:       nil,
-					PR:         nil,
-					Question:   nil,
-					QuestionID: 0,
-					PollErr:    "",
-					PollAt:     time.Time{},
-					Eligible:   0,
-					DeletedIDs: nil,
-					SaveTaskID: op.save.ID(),
-					SaveErr:    err.Error(),
-					StopReason: "",
+					Type:          EventHistorySaveFailed,
+					Task:          nil,
+					PR:            nil,
+					Question:      nil,
+					QuestionID:    0,
+					PollErr:       "",
+					PollAt:        time.Time{},
+					Eligible:      0,
+					DeletedIDs:    nil,
+					SaveTaskID:    op.save.ID(),
+					SaveErr:       err.Error(),
+					Notifications: "",
+					StopReason:    "",
 				})
 				s.mu.Unlock()
 			}
@@ -1043,6 +1092,7 @@ func (s *Server) snapshotLocked() Snapshot {
 		Questions:       questions,
 		LastPollAt:      s.lastPollAt,
 		LastPollErr:     s.lastPollErr,
+		Notifications:   s.cfg.Notifier.Mode().String(),
 		Reconciled:      ReconcileToDTO(s.cfg.Reconciled),
 	}
 }

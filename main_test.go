@@ -15,6 +15,7 @@ import (
 
 	"github.com/nguyenbry/reviewer-bot/daemon"
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/task"
@@ -87,6 +88,7 @@ func TestRunWiresLoopAndExitsOnQuitKey(t *testing.T) {
 		claudeWeight:   defaultClaudeWeight,
 		codexWeight:    defaultCodexWeight,
 		palette:        palettes[0],
+		notifications:  notify.ModeOff,
 	}
 	src := &stubSource{
 		called: atomic.Int32{},
@@ -181,6 +183,7 @@ func TestSessionPersistsCompletedTasksAboveInitialNextID(t *testing.T) {
 			claudeWeight:   defaultClaudeWeight,
 			codexWeight:    defaultCodexWeight,
 			palette:        palettes[0],
+			notifications:  notify.ModeOff,
 		},
 		source:        &stubSource{called: atomic.Int32{}, prs: []trigger.PullRequest{pr}},
 		lister:        nil,
@@ -260,6 +263,7 @@ func TestRemoteTUIAttachesDetachesReattachesAndStopsDaemon(t *testing.T) {
 		claudeWeight:   defaultClaudeWeight,
 		codexWeight:    defaultCodexWeight,
 		palette:        palettes[0],
+		notifications:  notify.ModeOff,
 	}
 
 	srv, err := daemon.NewServer(daemon.ServerConfig{
@@ -283,6 +287,7 @@ func TestRemoteTUIAttachesDetachesReattachesAndStopsDaemon(t *testing.T) {
 		InitialTasks:    nil,
 		InitialNextID:   0,
 		Reconciled:      store.ReconcileReport{},
+		Notifier:        nil,
 		Logger:          nil,
 	})
 	if err != nil {

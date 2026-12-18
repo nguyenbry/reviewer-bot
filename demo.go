@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
@@ -136,6 +137,7 @@ func newDemoSession(_ context.Context) (session, error) {
 			claudeWeight:   defaultClaudeWeight,
 			codexWeight:    defaultCodexWeight,
 			palette:        palettes[0],
+			notifications:  notify.ModeOff,
 		},
 		source:        source,
 		lister:        source,

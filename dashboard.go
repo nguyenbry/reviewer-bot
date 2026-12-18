@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -493,6 +494,17 @@ func (m model) footer(width int, g taskGroups) string {
 	}
 	if m.deleteTasks != nil {
 		keys = append(keys, keyHelp("d", "wipe"))
+	}
+	if m.setNotifications != nil {
+		label := "alerts"
+		switch m.notifications {
+		case notify.ModeOn:
+		case notify.ModeSilent:
+			label = "silent"
+		case notify.ModeOff:
+			label = "muted"
+		}
+		keys = append(keys, keyHelp("m", label))
 	}
 	keys = append(keys, keyHelp("z", "sky"), keyHelp("t", "theme"))
 	return spread(m.fitKeys(keys, width-visibleWidth(right)-1), right, width)

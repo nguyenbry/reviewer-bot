@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -47,53 +48,60 @@ const (
 	skyScreen
 )
 
+type notificationsChangedMsg struct {
+	mode notify.Mode
+}
+
 type modelConfig struct {
-	loadPRPage         func(gen uint64, page int, prefetch bool) tea.Cmd
-	enqueuePRs         func(prs []trigger.PullRequest, promptIndices []int) tea.Cmd
-	killTasks          func(targets []loop.KillTarget) tea.Cmd
-	answerQuestion     func(id uint64, ans loop.Answer) tea.Cmd
-	deleteTasks        func(ids []uint64) tea.Cmd
-	stopDaemon         func(killRunning bool) tea.Cmd
-	initialTasks       []loop.Task
-	initialQuestions   []loop.Question
-	initialLastPollAt  time.Time
-	initialLastPollErr error
-	daemonInfo         *daemonBannerInfo
-	prompts            []string
-	shares             []loop.Share
-	repos              []trigger.Repo
-	maxConcur          int
-	taskTimeout        time.Duration
-	pollInterval       time.Duration
-	palette            palette
-	clock              func() time.Time
+	loadPRPage           func(gen uint64, page int, prefetch bool) tea.Cmd
+	enqueuePRs           func(prs []trigger.PullRequest, promptIndices []int) tea.Cmd
+	killTasks            func(targets []loop.KillTarget) tea.Cmd
+	answerQuestion       func(id uint64, ans loop.Answer) tea.Cmd
+	deleteTasks          func(ids []uint64) tea.Cmd
+	setNotifications     func(mode notify.Mode) tea.Cmd
+	stopDaemon           func(killRunning bool) tea.Cmd
+	initialTasks         []loop.Task
+	initialQuestions     []loop.Question
+	initialLastPollAt    time.Time
+	initialLastPollErr   error
+	initialNotifications notify.Mode
+	daemonInfo           *daemonBannerInfo
+	prompts              []string
+	shares               []loop.Share
+	repos                []trigger.Repo
+	maxConcur            int
+	taskTimeout          time.Duration
+	pollInterval         time.Duration
+	palette              palette
+	clock                func() time.Time
 }
 
 type model struct {
 	modelConfig
 
-	tasks       []loop.Task
-	taskIndex   map[uint64]int
-	questions   []loop.Question
-	beats       map[runRef][]beat
-	notes       []note
-	lastPollAt  time.Time
-	lastPollErr error
-	daemonErr   error
-	screen      screen
-	screenAt    time.Time // when it came up
-	picker      prPicker
-	killer      killPane
-	inbox       questionPane
-	history     historyPane
-	quit        quitPane
-	lastPalette palette // the one palette is fading in from
-	paletteAt   time.Time
-	night       rgb
-	startedAt   time.Time
-	now         time.Time
-	width       int
-	height      int
+	tasks         []loop.Task
+	taskIndex     map[uint64]int
+	questions     []loop.Question
+	beats         map[runRef][]beat
+	notes         []note
+	lastPollAt    time.Time
+	lastPollErr   error
+	daemonErr     error
+	notifications notify.Mode
+	screen        screen
+	screenAt      time.Time // when it came up
+	picker        prPicker
+	killer        killPane
+	inbox         questionPane
+	history       historyPane
+	quit          quitPane
+	lastPalette   palette // the one palette is fading in from
+	paletteAt     time.Time
+	night         rgb
+	startedAt     time.Time
+	now           time.Time
+	width         int
+	height        int
 }
 
 func newModel(cfg modelConfig) model {
@@ -104,29 +112,30 @@ func newModel(cfg modelConfig) model {
 		index[t.ID()] = i
 	}
 	return model{
-		modelConfig: cfg,
-		tasks:       tasks,
-		taskIndex:   index,
-		questions:   slices.Clone(cfg.initialQuestions),
-		beats:       make(map[runRef][]beat),
-		notes:       nil,
-		lastPollAt:  cfg.initialLastPollAt,
-		lastPollErr: cfg.initialLastPollErr,
-		daemonErr:   nil,
-		screen:      dashboardScreen,
-		screenAt:    now,
-		picker:      newPRPicker(),
-		killer:      newKillPane(),
-		inbox:       newQuestionPane(),
-		history:     newHistoryPane(),
-		quit:        newQuitPane(),
-		lastPalette: cfg.palette,
-		paletteAt:   time.Time{},
-		night:       ink,
-		startedAt:   now,
-		now:         now,
-		width:       0,
-		height:      0,
+		modelConfig:   cfg,
+		tasks:         tasks,
+		taskIndex:     index,
+		questions:     slices.Clone(cfg.initialQuestions),
+		beats:         make(map[runRef][]beat),
+		notes:         nil,
+		lastPollAt:    cfg.initialLastPollAt,
+		lastPollErr:   cfg.initialLastPollErr,
+		daemonErr:     nil,
+		notifications: cfg.initialNotifications,
+		screen:        dashboardScreen,
+		screenAt:      now,
+		picker:        newPRPicker(),
+		killer:        newKillPane(),
+		inbox:         newQuestionPane(),
+		history:       newHistoryPane(),
+		quit:          newQuitPane(),
+		lastPalette:   cfg.palette,
+		paletteAt:     time.Time{},
+		night:         ink,
+		startedAt:     now,
+		now:           now,
+		width:         0,
+		height:        0,
 	}
 }
 
@@ -233,6 +242,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.warn("daemon "+msg.action+" failed", msg.err)
 		return m, nil
 
+	case notificationsChangedMsg:
+		m.notifications = msg.mode
+		return m, nil
+
 	case daemonStoppedMsg:
 		if msg.err == nil {
 			return m, tea.Quit
@@ -333,6 +346,8 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openHistory()
 	case "t":
 		m.nextPalette()
+	case "m":
+		return m.cycleNotifications()
 	case "z":
 		m.show(skyScreen)
 	}
@@ -345,10 +360,37 @@ func (m model) handleSkyKey(key string) (tea.Model, tea.Cmd) {
 		return m.openQuit()
 	case "t":
 		m.nextPalette()
+	case "m":
+		return m.cycleNotifications()
 	case "z", "esc":
 		m.show(dashboardScreen)
 	}
 	return m, nil
+}
+
+func (m model) cycleNotifications() (tea.Model, tea.Cmd) {
+	if m.setNotifications == nil {
+		return m, nil
+	}
+	next := m.notifications.Next()
+	m.notifications = next
+	const mark = "♪"
+	if last := len(m.notes) - 1; last >= 0 && m.notes[last].mark == mark {
+		m.notes = m.notes[:last]
+	}
+	c := emerald
+	desc := "banners + sound"
+	switch next {
+	case notify.ModeOn:
+	case notify.ModeSilent:
+		c = amber
+		desc = "banners only (silent)"
+	case notify.ModeOff:
+		c = slate500
+		desc = "muted"
+	}
+	m.note(mark, c, tint(slate200, "macOS notifications: "+next.String())+tint(slate500, "  "+desc+" · set NOTIFICATIONS="+next.String()))
+	return m, m.setNotifications(next)
 }
 
 func (m *model) show(s screen) {

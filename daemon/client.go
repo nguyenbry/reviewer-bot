@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -87,6 +88,7 @@ func (c *Client) Status(ctx context.Context) (StatusInfo, error) {
 		KillTargets:     nil,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     false,
 	})
 	if err != nil {
@@ -118,6 +120,7 @@ func (c *Client) Subscribe(ctx context.Context, configHash string) (*Subscriptio
 		KillTargets:     nil,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     false,
 	}
 	if err := writeClientJSON(conn, req); err != nil {
@@ -210,6 +213,7 @@ func (c *Client) ListPRPage(ctx context.Context, page, pageSize int) (trigger.Pa
 		KillTargets:     nil,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     false,
 	})
 	if err != nil {
@@ -246,6 +250,7 @@ func (c *Client) EnqueueWithPrompts(ctx context.Context, prs []trigger.PullReque
 		KillTargets:     nil,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     false,
 	})
 	return err
@@ -282,6 +287,7 @@ func (c *Client) KillTargets(ctx context.Context, targets []loop.KillTarget) err
 		KillTargets:     dtos,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     false,
 	})
 	return err
@@ -305,6 +311,7 @@ func (c *Client) AnswerQuestion(ctx context.Context, id uint64, ans loop.Answer)
 		KillTargets:     nil,
 		QuestionID:      id,
 		Answer:          &dto,
+		Notifications:   "",
 		KillRunning:     false,
 	})
 	return err
@@ -324,12 +331,34 @@ func (c *Client) DeleteTasks(ctx context.Context, ids []uint64) (int64, error) {
 		KillTargets:     nil,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     false,
 	})
 	if err != nil {
 		return 0, err
 	}
 	return resp.Removed, nil
+}
+
+// SetNotifications updates the running daemon's live notification mode
+// (on, silent, or off) and broadcasts the change to all attached TUIs.
+func (c *Client) SetNotifications(ctx context.Context, mode notify.Mode) error {
+	_, err := c.call(ctx, Request{
+		Type:            reqSetNotifications,
+		ProtocolVersion: ProtocolVersion,
+		ConfigHash:      "",
+		Page:            0,
+		PageSize:        0,
+		PRs:             nil,
+		PromptIndices:   nil,
+		TaskIDs:         nil,
+		KillTargets:     nil,
+		QuestionID:      0,
+		Answer:          nil,
+		Notifications:   mode.String(),
+		KillRunning:     false,
+	})
+	return err
 }
 
 // Shutdown asks the daemon to stop cleanly (optionally killing all running
@@ -347,6 +376,7 @@ func (c *Client) Shutdown(ctx context.Context, killRunning bool) error {
 		KillTargets:     nil,
 		QuestionID:      0,
 		Answer:          nil,
+		Notifications:   "",
 		KillRunning:     killRunning,
 	})
 	return err

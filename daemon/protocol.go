@@ -16,24 +16,26 @@ import (
 const ProtocolVersion = 1
 
 const (
-	reqSubscribe      = "subscribe"
-	reqStatus         = "status"
-	reqListPRPage     = "list_pr_page"
-	reqEnqueue        = "enqueue"
-	reqKillTasks      = "kill_tasks"
-	reqAnswerQuestion = "answer_question"
-	reqDeleteTasks    = "delete_tasks"
-	reqShutdown       = "shutdown"
+	reqSubscribe        = "subscribe"
+	reqStatus           = "status"
+	reqListPRPage       = "list_pr_page"
+	reqEnqueue          = "enqueue"
+	reqKillTasks        = "kill_tasks"
+	reqAnswerQuestion   = "answer_question"
+	reqDeleteTasks      = "delete_tasks"
+	reqSetNotifications = "set_notifications"
+	reqShutdown         = "shutdown"
 
-	EventTaskUpdated       = "task_updated"
-	EventTaskSkipped       = "task_skipped"
-	EventQuestionAsked     = "question_asked"
-	EventQuestionResolved  = "question_resolved"
-	EventPollFailed        = "poll_failed"
-	EventPollSucceeded     = "poll_succeeded"
-	EventTasksDeleted      = "tasks_deleted"
-	EventHistorySaveFailed = "history_save_failed"
-	EventDaemonStopping    = "daemon_stopping"
+	EventTaskUpdated          = "task_updated"
+	EventTaskSkipped          = "task_skipped"
+	EventQuestionAsked        = "question_asked"
+	EventQuestionResolved     = "question_resolved"
+	EventPollFailed           = "poll_failed"
+	EventPollSucceeded        = "poll_succeeded"
+	EventTasksDeleted         = "tasks_deleted"
+	EventHistorySaveFailed    = "history_save_failed"
+	EventNotificationsChanged = "notifications_changed"
+	EventDaemonStopping       = "daemon_stopping"
 )
 
 // KillTargetDTO serializes loop.KillTarget over the daemon socket.
@@ -56,6 +58,7 @@ type Request struct {
 	KillTargets     []KillTargetDTO  `json:"kill_targets,omitempty"`
 	QuestionID      uint64           `json:"question_id,omitempty"`
 	Answer          *AnswerDTO       `json:"answer,omitempty"`
+	Notifications   string           `json:"notifications,omitempty"`
 	KillRunning     bool             `json:"kill_running,omitempty"`
 }
 
@@ -91,6 +94,7 @@ type Snapshot struct {
 	Questions       []QuestionDTO      `json:"questions,omitempty"`
 	LastPollAt      time.Time          `json:"last_poll_at"`
 	LastPollErr     string             `json:"last_poll_err,omitempty"`
+	Notifications   string             `json:"notifications,omitempty"`
 	Reconciled      ReconcileReportDTO `json:"reconciled"`
 }
 
@@ -113,18 +117,19 @@ type StatusInfo struct {
 
 // EventMessage is one live event pushed from the daemon to subscribed TUIs.
 type EventMessage struct {
-	Type       string          `json:"type"`
-	Task       *TaskDTO        `json:"task,omitempty"`
-	PR         *PullRequestDTO `json:"pr,omitempty"`
-	Question   *QuestionDTO    `json:"question,omitempty"`
-	QuestionID uint64          `json:"question_id,omitempty"`
-	PollErr    string          `json:"poll_err,omitempty"`
-	PollAt     time.Time       `json:"poll_at"`
-	Eligible   int             `json:"eligible,omitempty"`
-	DeletedIDs []uint64        `json:"deleted_ids,omitempty"`
-	SaveTaskID uint64          `json:"save_task_id,omitempty"`
-	SaveErr    string          `json:"save_err,omitempty"`
-	StopReason string          `json:"stop_reason,omitempty"`
+	Type          string          `json:"type"`
+	Task          *TaskDTO        `json:"task,omitempty"`
+	PR            *PullRequestDTO `json:"pr,omitempty"`
+	Question      *QuestionDTO    `json:"question,omitempty"`
+	QuestionID    uint64          `json:"question_id,omitempty"`
+	PollErr       string          `json:"poll_err,omitempty"`
+	PollAt        time.Time       `json:"poll_at"`
+	Eligible      int             `json:"eligible,omitempty"`
+	DeletedIDs    []uint64        `json:"deleted_ids,omitempty"`
+	SaveTaskID    uint64          `json:"save_task_id,omitempty"`
+	SaveErr       string          `json:"save_err,omitempty"`
+	Notifications string          `json:"notifications,omitempty"`
+	StopReason    string          `json:"stop_reason,omitempty"`
 }
 
 // RepoDTO serializes trigger.Repo.
