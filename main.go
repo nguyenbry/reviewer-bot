@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -15,6 +19,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/joho/godotenv"
 
+	"github.com/nguyenbry/reviewer-bot/daemon"
 	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/store"
@@ -23,9 +28,16 @@ import (
 )
 
 const (
-	dbStartupTimeout = 30 * time.Second
-	dbOpTimeout      = 10 * time.Second
-	saveQueueBuffer  = 64
+	dbStartupTimeout  = 30 * time.Second
+	dbOpTimeout       = 10 * time.Second
+	saveQueueBuffer   = 64
+	daemonLogFilePerm = 0o600
+	daemonDirPerm     = 0o700
+)
+
+var (
+	errNoRunningDaemon = errors.New("no reviewer-bot daemon is currently running")
+	errConflictingMode = errors.New("only one mode flag (--demo, --daemon, --attach, --stop, --status) may be specified")
 )
 
 type prLister interface {
@@ -48,31 +60,349 @@ var (
 	_ loop.InteractiveRunner = (*task.ClaudeRunner)(nil)
 	_ loop.Router            = (*loop.WeightedRouter)(nil)
 	_ taskHistoryStore       = (*store.Store)(nil)
+	_ daemon.HistoryStore    = (*store.Store)(nil)
+	_ daemon.PRLister        = (*trigger.Poller)(nil)
 )
 
 func main() {
 	demo := flag.Bool("demo", false, "show the TUI with made-up pull requests and reviews; needs no setup")
+	runAsDaemon := flag.Bool("daemon", false, "run the headless reviewer-bot backend daemon in the foreground")
+	attachOnly := flag.Bool("attach", false, "attach the TUI to an already-running daemon without starting one")
+	stopFlag := flag.Bool("stop", false, "stop the running daemon and terminate any active review tasks")
+	statusFlag := flag.Bool("status", false, "print the status of the running daemon")
+	socketOverride := flag.String("socket", "", "override Unix socket path for daemon client/server")
+	logFile := flag.String("log-file", "", "write daemon structured logs to this file instead of stderr")
 	flag.Parse()
 
 	stderrLogger := newLogger(os.Stderr, colorprofile.Detect(os.Stderr, os.Environ()))
-	setUp := newSession
-	if *demo {
-		setUp = newDemoSession
+
+	modes := 0
+	for _, enabled := range []bool{*demo, *runAsDaemon, *attachOnly, *stopFlag, *statusFlag} {
+		if enabled {
+			modes++
+		}
 	}
-	s, err := setUp(context.Background())
-	if err != nil {
-		stderrLogger.Fatal("startup failed", "err", err)
+	if modes > 1 {
+		stderrLogger.Fatal("invalid flags", "err", errConflictingMode)
 	}
-	defer s.close()
-	if err := s.run(context.Background(), os.Stdin, os.Stdout, os.Environ()); err != nil {
-		stderrLogger.Error("reviewer-bot exited with error", "err", err)
-		s.close()
-		os.Exit(1)
+
+	switch {
+	case *demo:
+		s, err := newDemoSession(context.Background())
+		if err != nil {
+			stderrLogger.Fatal("startup failed", "err", err)
+		}
+		defer s.close()
+		if err := s.run(context.Background(), os.Stdin, os.Stdout, os.Environ()); err != nil {
+			stderrLogger.Error("reviewer-bot exited with error", "err", err)
+			s.close()
+			os.Exit(1)
+		}
+
+	case *runAsDaemon:
+		if err := runDaemonMode(*socketOverride, *logFile); err != nil {
+			stderrLogger.Fatal("daemon failed", "err", err)
+		}
+
+	case *statusFlag:
+		if err := runStatusMode(*socketOverride, os.Stdout); err != nil {
+			stderrLogger.Fatal("status check failed", "err", err)
+		}
+
+	case *stopFlag:
+		if err := runStopMode(*socketOverride, os.Stdout); err != nil {
+			stderrLogger.Fatal("stop daemon failed", "err", err)
+		}
+
+	default:
+		if err := runClientTUIMode(*attachOnly, *socketOverride); err != nil {
+			stderrLogger.Fatal("reviewer-bot exited with error", "err", err)
+		}
 	}
 }
 
-// session is everything one run of the app needs, so the real app and the demo
-// differ only in how they build it.
+func loadAppConfig() (appConfig, error) {
+	// Load local .env if present without overriding existing environment variables.
+	_ = godotenv.Load()
+
+	cfg, err := loadConfig(os.Getenv)
+	if err != nil {
+		return appConfig{}, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return cfg, nil
+}
+
+func resolveDaemonPaths(cfg appConfig, socketOverride string) daemon.Paths {
+	paths := daemon.ResolvePaths(cfg.databaseURL)
+	if trimmed := strings.TrimSpace(socketOverride); trimmed != "" {
+		paths.SocketPath = trimmed
+	}
+	return paths
+}
+
+func openLookupStore(ctx context.Context, databaseURL string) (*store.Store, error) {
+	dbCtx, cancel := context.WithTimeout(ctx, dbStartupTimeout)
+	defer cancel()
+	st, err := store.Open(dbCtx, databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("initialize database: %w", err)
+	}
+	return st, nil
+}
+
+func runDaemonMode(socketOverride, logFilePath string) error {
+	logWriter := io.Writer(os.Stderr)
+	profile := colorprofile.Detect(os.Stderr, os.Environ())
+	var closeLog func()
+	if trimmed := strings.TrimSpace(logFilePath); trimmed != "" {
+		if err := os.MkdirAll(filepath.Dir(trimmed), daemonDirPerm); err != nil {
+			return fmt.Errorf("create daemon log dir: %w", err)
+		}
+		f, err := os.OpenFile(trimmed, os.O_CREATE|os.O_WRONLY|os.O_APPEND, daemonLogFilePerm)
+		if err != nil {
+			return fmt.Errorf("open daemon log file %s: %w", trimmed, err)
+		}
+		logWriter = f
+		profile = colorprofile.Ascii
+		closeLog = func() { _ = f.Close() }
+		defer closeLog()
+	}
+	logger := newLogger(logWriter, profile)
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	cfg, err := loadAppConfig()
+	if err != nil {
+		logger.Error("daemon configuration error", "err", err)
+		return err
+	}
+	paths := resolveDaemonPaths(cfg, socketOverride)
+
+	dbCtx, cancelDB := context.WithTimeout(sigCtx, dbStartupTimeout)
+	historyStore, err := store.Open(dbCtx, cfg.databaseURL)
+	cancelDB()
+	if err != nil {
+		logger.Error("database startup failed", "err", err)
+		return fmt.Errorf("initialize database: %w", err)
+	}
+	defer historyStore.Close()
+
+	lockKey := daemon.AdvisoryLockKey(cfg.databaseURL)
+	lockCtx, cancelLock := context.WithTimeout(sigCtx, dbStartupTimeout)
+	releaseLock, acquired, err := historyStore.AcquireDaemonLock(lockCtx, lockKey)
+	cancelLock()
+	if err != nil {
+		logger.Error("failed to acquire daemon lock", "err", err)
+		return fmt.Errorf("acquire daemon db lock: %w", err)
+	}
+	if !acquired {
+		logger.Error("another daemon already owns this database")
+		return daemon.ErrDaemonAlreadyRunning
+	}
+	defer releaseLock()
+
+	daemonID := daemon.NewDaemonID()
+	recCtx, cancelRec := context.WithTimeout(sigCtx, dbStartupTimeout)
+	reconciled, err := historyStore.ReconcileStaleRuns(recCtx, daemonID, task.KillVerifiedProcessTree)
+	cancelRec()
+	if err != nil {
+		logger.Error("stale run reconciliation failed", "err", err)
+		return fmt.Errorf("reconcile stale runs: %w", err)
+	}
+	if reconciled.LostRuns > 0 {
+		logger.Warn("recovered lost runs from previous daemon",
+			"lost_runs", reconciled.LostRuns,
+			"lost_queued", reconciled.LostQueued,
+			"killed_orphans", reconciled.KilledOrphans,
+		)
+	}
+
+	loadCtx, cancelLoad := context.WithTimeout(sigCtx, dbStartupTimeout)
+	initialTasks, initialNextID, err := historyStore.LoadTasks(loadCtx)
+	cancelLoad()
+	if err != nil {
+		logger.Error("load saved review history failed", "err", err)
+		return fmt.Errorf("load saved review history: %w", err)
+	}
+
+	poller, err := trigger.NewPoller(trigger.Config{
+		Token:      cfg.githubToken,
+		Repos:      cfg.repos,
+		BaseURL:    "",
+		HTTPClient: nil,
+	})
+	if err != nil {
+		logger.Error("github trigger init failed", "err", err)
+		return fmt.Errorf("initialize github trigger: %w", err)
+	}
+	prompts, err := openPrompts(cfg.promptFiles)
+	if err != nil {
+		logger.Error("prompt file open failed", "err", err)
+		return fmt.Errorf("invalid prompt file: %w", err)
+	}
+
+	cliCtx, cancelCLI := context.WithTimeout(sigCtx, cliAvailabilityTimeout)
+	router, skipped, err := selectAvailableRunners(cliCtx, enabledRunners(cfg))
+	cancelCLI()
+	if err != nil {
+		logger.Error("no available CLI runners", "err", err)
+		return err
+	}
+
+	ghCtx, cancelGH := context.WithTimeout(sigCtx, ghPreflightTimeout)
+	err = checkGHAccess(ghCtx, cfg.repos)
+	cancelGH()
+	if err != nil {
+		logger.Error("gh access check failed", "err", err)
+		return err
+	}
+
+	skippedDTOs := make([]daemon.SkippedCLIDTO, 0, len(skipped))
+	for _, s := range skipped {
+		skippedDTOs = append(skippedDTOs, daemon.SkippedCLIDTO{
+			Model: s.model,
+			Err:   s.err.Error(),
+		})
+	}
+	workDir, _ := os.Getwd()
+
+	srv, err := daemon.NewServer(daemon.ServerConfig{
+		DaemonID:        daemonID,
+		SocketPath:      paths.SocketPath,
+		ConfigHash:      cfg.configHash(),
+		WorkDir:         workDir,
+		AdvisoryLockKey: lockKey,
+		LockHeld:        true,
+		Repos:           cfg.repos,
+		Shares:          router.Shares(),
+		MaxConcurrency:  cfg.maxConcurrency,
+		TaskTimeout:     cfg.taskTimeout,
+		PollInterval:    cfg.pollInterval,
+		Skipped:         skippedDTOs,
+		Source:          poller,
+		Lister:          poller,
+		Router:          router,
+		Prompts:         prompts,
+		Store:           historyStore,
+		InitialTasks:    initialTasks,
+		InitialNextID:   initialNextID,
+		Reconciled:      reconciled,
+		Logger:          logger,
+	})
+	if err != nil {
+		logger.Error("create daemon server failed", "err", err)
+		return fmt.Errorf("create daemon server: %w", err)
+	}
+	if err := srv.Run(sigCtx); err != nil {
+		logger.Error("daemon exited with error", "err", err)
+		return fmt.Errorf("run daemon: %w", err)
+	}
+	return nil
+}
+
+func runClientTUIMode(attachOnly bool, socketOverride string) error {
+	ctx := context.Background()
+	cfg, err := loadAppConfig()
+	if err != nil {
+		return err
+	}
+	paths := resolveDaemonPaths(cfg, socketOverride)
+
+	lookupStore, err := openLookupStore(ctx, cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+
+	var (
+		sockPath string
+		started  bool
+	)
+	if attachOnly {
+		sock, _, ok := daemon.FindRunningSocket(ctx, paths, lookupStore)
+		lookupStore.Close()
+		if !ok {
+			return errNoRunningDaemon
+		}
+		sockPath = sock
+	} else {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			lookupStore.Close()
+			return fmt.Errorf("locate reviewer-bot binary: %w", exeErr)
+		}
+		workDir, _ := os.Getwd()
+		sock, didStart, ensureErr := daemon.EnsureRunning(ctx, paths, lookupStore,
+			func(_ context.Context, p daemon.Paths) (<-chan error, error) {
+				args := []string{"--daemon", "--socket", p.SocketPath, "--log-file", p.LogPath}
+				return daemon.SpawnDetached(exe, args, workDir, p)
+			})
+		lookupStore.Close()
+		if ensureErr != nil {
+			return fmt.Errorf("start or connect to daemon: %w", ensureErr)
+		}
+		sockPath = sock
+		started = didStart
+	}
+
+	return runRemoteTUI(ctx, daemon.NewClient(sockPath), cfg, started, os.Stdin, os.Stdout, os.Environ())
+}
+
+func runStatusMode(socketOverride string, out io.Writer) error {
+	ctx := context.Background()
+	cfg, err := loadAppConfig()
+	if err != nil {
+		return err
+	}
+	paths := resolveDaemonPaths(cfg, socketOverride)
+	lookupStore, err := openLookupStore(ctx, cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+	sock, st, ok := daemon.FindRunningSocket(ctx, paths, lookupStore)
+	lookupStore.Close()
+	if !ok {
+		_, _ = fmt.Fprintln(out, "reviewer-bot daemon is not running")
+		return nil
+	}
+
+	_, _ = fmt.Fprintf(out, "reviewer-bot daemon running\n")
+	_, _ = fmt.Fprintf(out, "  pid:      %d\n", st.PID)
+	_, _ = fmt.Fprintf(out, "  uptime:   %s\n", formatTook(time.Since(st.StartedAt)))
+	_, _ = fmt.Fprintf(out, "  socket:   %s\n", sock)
+	_, _ = fmt.Fprintf(out, "  repos:    %s\n", strings.Join(st.Repos, ", "))
+	_, _ = fmt.Fprintf(out, "  tasks:    %d running, %d queued, %d waiting, %d finished (%d failed)\n",
+		st.Running, st.Queued, st.Waiting, st.Finished, st.Failed)
+	return nil
+}
+
+func runStopMode(socketOverride string, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), daemonActionTimeout)
+	defer cancel()
+	cfg, err := loadAppConfig()
+	if err != nil {
+		return err
+	}
+	paths := resolveDaemonPaths(cfg, socketOverride)
+	lookupStore, err := openLookupStore(ctx, cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+	sock, st, ok := daemon.FindRunningSocket(ctx, paths, lookupStore)
+	lookupStore.Close()
+	if !ok {
+		_, _ = fmt.Fprintln(out, "reviewer-bot daemon is not running")
+		return nil
+	}
+	if err := daemon.NewClient(sock).Shutdown(ctx, true); err != nil {
+		return fmt.Errorf("stop daemon (pid %d): %w", st.PID, err)
+	}
+	_, _ = fmt.Fprintf(out, "stopped reviewer-bot daemon (pid %d)\n", st.PID)
+	return nil
+}
+
+// session is everything one standalone in-process run of the app needs (used by
+// --demo and unit tests).
 type session struct {
 	cfg           appConfig
 	source        loop.Source
@@ -84,75 +414,6 @@ type session struct {
 	initialTasks  []loop.Task
 	initialNextID uint64
 	close         func()
-}
-
-// newSession loads the configuration, probes and migrates Postgres, loads saved
-// review history, and checks every CLI the bot relies on.
-func newSession(ctx context.Context) (session, error) {
-	// Load local .env if present without overriding existing environment variables.
-	_ = godotenv.Load()
-
-	cfg, err := loadConfig(os.Getenv)
-	if err != nil {
-		return session{}, fmt.Errorf("invalid configuration: %w", err)
-	}
-
-	dbCtx, cancelDB := context.WithTimeout(ctx, dbStartupTimeout)
-	defer cancelDB()
-	historyStore, err := store.Open(dbCtx, cfg.databaseURL)
-	if err != nil {
-		return session{}, fmt.Errorf("initialize database: %w", err)
-	}
-	keepStore := false
-	defer func() {
-		if !keepStore {
-			historyStore.Close()
-		}
-	}()
-	initialTasks, initialNextID, err := historyStore.LoadTasks(dbCtx)
-	if err != nil {
-		return session{}, fmt.Errorf("load saved review history: %w", err)
-	}
-
-	poller, err := trigger.NewPoller(trigger.Config{
-		Token:      cfg.githubToken,
-		Repos:      cfg.repos,
-		BaseURL:    "",
-		HTTPClient: nil,
-	})
-	if err != nil {
-		return session{}, fmt.Errorf("initialize github trigger: %w", err)
-	}
-	prompts, err := openPrompts(cfg.promptFiles)
-	if err != nil {
-		return session{}, fmt.Errorf("invalid prompt file: %w", err)
-	}
-
-	cliCtx, cancelCLI := context.WithTimeout(ctx, cliAvailabilityTimeout)
-	defer cancelCLI()
-	router, skipped, err := selectAvailableRunners(cliCtx, enabledRunners(cfg))
-	if err != nil {
-		return session{}, err
-	}
-
-	ghCtx, cancelGH := context.WithTimeout(ctx, ghPreflightTimeout)
-	defer cancelGH()
-	if err := checkGHAccess(ghCtx, cfg.repos); err != nil {
-		return session{}, err
-	}
-	keepStore = true
-	return session{
-		cfg:           cfg,
-		source:        poller,
-		lister:        poller,
-		router:        router,
-		prompts:       prompts,
-		skipped:       skipped,
-		history:       historyStore,
-		initialTasks:  initialTasks,
-		initialNextID: initialNextID,
-		close:         historyStore.Close,
-	}, nil
 }
 
 // openPrompts opens every prompt file in order, or reports all the bad ones.
@@ -194,7 +455,7 @@ func newLogger(w io.Writer, profile colorprofile.Profile) *log.Logger {
 	return logger
 }
 
-// run shows the TUI and reviews pull requests until the user quits.
+// run shows the standalone TUI and reviews pull requests until the user quits.
 func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -289,17 +550,19 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 		}
 	}
 
-	enqueuePRs := func(prs []trigger.PullRequest) tea.Cmd {
+	enqueuePRs := func(prs []trigger.PullRequest, promptIndices []int) tea.Cmd {
+		batch := slices.Clone(prs)
+		selectedPrompts := slices.Clone(promptIndices)
 		return func() tea.Msg {
-			runnerLoop.Enqueue(ctx, prs...)
+			runnerLoop.EnqueueWithPrompts(ctx, batch, selectedPrompts)
 			return nil
 		}
 	}
 
-	killTasks := func(ids []uint64) tea.Cmd {
-		targets := slices.Clone(ids)
+	killTasks := func(targets []loop.KillTarget) tea.Cmd {
+		batch := slices.Clone(targets)
 		return func() tea.Msg {
-			runnerLoop.Kill(ctx, targets...)
+			runnerLoop.KillTargets(ctx, batch...)
 			return nil
 		}
 	}
@@ -332,20 +595,31 @@ func (s session) run(ctx context.Context, stdin io.Reader, stdout io.Writer, env
 		}
 	}
 
+	promptNames := make([]string, 0, len(s.prompts))
+	for _, f := range s.prompts {
+		promptNames = append(promptNames, f.Name())
+	}
+
 	m := newModel(modelConfig{
-		loadPRPage:     loadPRPage,
-		enqueuePRs:     enqueuePRs,
-		killTasks:      killTasks,
-		answerQuestion: answerQuestion,
-		deleteTasks:    deleteTasks,
-		initialTasks:   s.initialTasks,
-		shares:         s.router.Shares(),
-		repos:          s.cfg.repos,
-		maxConcur:      s.cfg.maxConcurrency,
-		taskTimeout:    s.cfg.taskTimeout,
-		pollInterval:   s.cfg.pollInterval,
-		palette:        s.cfg.palette,
-		clock:          time.Now,
+		loadPRPage:         loadPRPage,
+		enqueuePRs:         enqueuePRs,
+		killTasks:          killTasks,
+		answerQuestion:     answerQuestion,
+		deleteTasks:        deleteTasks,
+		stopDaemon:         nil,
+		initialTasks:       s.initialTasks,
+		initialQuestions:   nil,
+		initialLastPollAt:  time.Time{},
+		initialLastPollErr: nil,
+		daemonInfo:         nil,
+		prompts:            promptNames,
+		shares:             s.router.Shares(),
+		repos:              s.cfg.repos,
+		maxConcur:          s.cfg.maxConcurrency,
+		taskTimeout:        s.cfg.taskTimeout,
+		pollInterval:       s.cfg.pollInterval,
+		palette:            s.cfg.palette,
+		clock:              time.Now,
 	})
 
 	for _, skipped := range s.skipped {

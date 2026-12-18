@@ -20,6 +20,49 @@ type procEntry struct {
 	pgid int
 }
 
+// ProcessStartTime returns the OS start timestamp string (`ps -o lstart=`) for
+// pid, or "" if the process does not exist or cannot be inspected. Comparing
+// this timestamp before signaling prevents ever killing a recycled PID.
+func ProcessStartTime(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), psLookupTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(string(out)), " ")
+}
+
+// ProcessMatches reports whether pid is currently alive and its OS start
+// timestamp exactly matches expectedStart.
+func ProcessMatches(pid int, expectedStart string) bool {
+	want := strings.Join(strings.Fields(expectedStart), " ")
+	if pid <= 1 || want == "" {
+		return false
+	}
+	return ProcessStartTime(pid) == want
+}
+
+// KillVerifiedProcessTree kills the process tree rooted at pid only when pid is
+// still alive and its OS start timestamp matches expectedStart. It returns
+// killed=false, err=nil when the process already exited or the PID was reused
+// by an unrelated process.
+func KillVerifiedProcessTree(pid int, expectedStart string) (bool, error) {
+	if !ProcessMatches(pid, expectedStart) {
+		return false, nil
+	}
+	if err := killProcessTree(pid); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // killProcessTree terminates rootPID, its process group, and every descendant
 // process (including children that called setsid or setpgid to start a new
 // session/process group). It freezes the tree with SIGSTOP first, re-scans once

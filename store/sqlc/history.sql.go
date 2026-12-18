@@ -23,12 +23,125 @@ func (q *Queries) DeleteReviewTasks(ctx context.Context, ids []int64) (int64, er
 	return result.RowsAffected(), nil
 }
 
+const getActiveDaemonInstance = `-- name: GetActiveDaemonInstance :one
+SELECT
+    daemon_id,
+    pid,
+    proc_start_time,
+    socket_path,
+    config_hash,
+    work_dir,
+    started_at,
+    heartbeat_at
+FROM daemon_instances
+WHERE stopped_at IS NULL
+ORDER BY heartbeat_at DESC
+LIMIT 1
+`
+
+type GetActiveDaemonInstanceRow struct {
+	DaemonID      string
+	Pid           int32
+	ProcStartTime string
+	SocketPath    string
+	ConfigHash    string
+	WorkDir       string
+	StartedAt     time.Time
+	HeartbeatAt   time.Time
+}
+
+func (q *Queries) GetActiveDaemonInstance(ctx context.Context) (GetActiveDaemonInstanceRow, error) {
+	row := q.db.QueryRow(ctx, getActiveDaemonInstance)
+	var i GetActiveDaemonInstanceRow
+	err := row.Scan(
+		&i.DaemonID,
+		&i.Pid,
+		&i.ProcStartTime,
+		&i.SocketPath,
+		&i.ConfigHash,
+		&i.WorkDir,
+		&i.StartedAt,
+		&i.HeartbeatAt,
+	)
+	return i, err
+}
+
+const heartbeatDaemonInstance = `-- name: HeartbeatDaemonInstance :exec
+UPDATE daemon_instances
+SET heartbeat_at = $1
+WHERE daemon_id = $2
+  AND stopped_at IS NULL
+`
+
+type HeartbeatDaemonInstanceParams struct {
+	HeartbeatAt time.Time
+	DaemonID    string
+}
+
+func (q *Queries) HeartbeatDaemonInstance(ctx context.Context, arg HeartbeatDaemonInstanceParams) error {
+	_, err := q.db.Exec(ctx, heartbeatDaemonInstance, arg.HeartbeatAt, arg.DaemonID)
+	return err
+}
+
+const listActiveReviewRuns = `-- name: ListActiveReviewRuns :many
+SELECT
+    task_id,
+    run_index,
+    status,
+    daemon_id,
+    pid,
+    pgid,
+    proc_start_time
+FROM review_runs
+WHERE status IN ('pending', 'running')
+ORDER BY task_id ASC, run_index ASC
+`
+
+type ListActiveReviewRunsRow struct {
+	TaskID        int64
+	RunIndex      int32
+	Status        string
+	DaemonID      *string
+	Pid           *int32
+	Pgid          *int32
+	ProcStartTime *string
+}
+
+func (q *Queries) ListActiveReviewRuns(ctx context.Context) ([]ListActiveReviewRunsRow, error) {
+	rows, err := q.db.Query(ctx, listActiveReviewRuns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveReviewRunsRow
+	for rows.Next() {
+		var i ListActiveReviewRunsRow
+		if err := rows.Scan(
+			&i.TaskID,
+			&i.RunIndex,
+			&i.Status,
+			&i.DaemonID,
+			&i.Pid,
+			&i.Pgid,
+			&i.ProcStartTime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listReviewRuns = `-- name: ListReviewRuns :many
 SELECT
     task_id,
     run_index,
     prompt_path,
     model,
+    status,
     started_at,
     finished_at,
     printed,
@@ -37,20 +150,33 @@ FROM review_runs
 ORDER BY task_id ASC, run_index ASC
 `
 
-func (q *Queries) ListReviewRuns(ctx context.Context) ([]ReviewRun, error) {
+type ListReviewRunsRow struct {
+	TaskID     int64
+	RunIndex   int32
+	PromptPath string
+	Model      string
+	Status     string
+	StartedAt  *time.Time
+	FinishedAt *time.Time
+	Printed    int32
+	ErrorText  *string
+}
+
+func (q *Queries) ListReviewRuns(ctx context.Context) ([]ListReviewRunsRow, error) {
 	rows, err := q.db.Query(ctx, listReviewRuns)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ReviewRun
+	var items []ListReviewRunsRow
 	for rows.Next() {
-		var i ReviewRun
+		var i ListReviewRunsRow
 		if err := rows.Scan(
 			&i.TaskID,
 			&i.RunIndex,
 			&i.PromptPath,
 			&i.Model,
+			&i.Status,
 			&i.StartedAt,
 			&i.FinishedAt,
 			&i.Printed,
@@ -111,22 +237,170 @@ func (q *Queries) ListReviewTasks(ctx context.Context) ([]ReviewTask, error) {
 	return items, nil
 }
 
+const markReviewRunLost = `-- name: MarkReviewRunLost :execrows
+UPDATE review_runs
+SET status = 'lost',
+    finished_at = COALESCE(finished_at, $1),
+    error_text = $2,
+    pid = NULL,
+    pgid = NULL,
+    proc_start_time = NULL
+WHERE task_id = $3
+  AND run_index = $4
+  AND status IN ('pending', 'running')
+`
+
+type MarkReviewRunLostParams struct {
+	FinishedAt *time.Time
+	ErrorText  *string
+	TaskID     int64
+	RunIndex   int32
+}
+
+func (q *Queries) MarkReviewRunLost(ctx context.Context, arg MarkReviewRunLostParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markReviewRunLost,
+		arg.FinishedAt,
+		arg.ErrorText,
+		arg.TaskID,
+		arg.RunIndex,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const probeReviewTables = `-- name: ProbeReviewTables :one
 SELECT
     (SELECT COUNT(*) FROM review_tasks) AS task_count,
-    (SELECT COUNT(*) FROM review_runs) AS run_count
+    (SELECT COUNT(*) FROM review_runs) AS run_count,
+    (SELECT COUNT(*) FROM daemon_instances) AS daemon_count
 `
 
 type ProbeReviewTablesRow struct {
-	TaskCount int64
-	RunCount  int64
+	TaskCount   int64
+	RunCount    int64
+	DaemonCount int64
 }
 
 func (q *Queries) ProbeReviewTables(ctx context.Context) (ProbeReviewTablesRow, error) {
 	row := q.db.QueryRow(ctx, probeReviewTables)
 	var i ProbeReviewTablesRow
-	err := row.Scan(&i.TaskCount, &i.RunCount)
+	err := row.Scan(&i.TaskCount, &i.RunCount, &i.DaemonCount)
 	return i, err
+}
+
+const recordReviewRunProcess = `-- name: RecordReviewRunProcess :exec
+UPDATE review_runs
+SET daemon_id = $1,
+    pid = $2,
+    pgid = $3,
+    proc_start_time = $4
+WHERE task_id = $5
+  AND run_index = $6
+  AND status = 'running'
+`
+
+type RecordReviewRunProcessParams struct {
+	DaemonID      *string
+	Pid           *int32
+	Pgid          *int32
+	ProcStartTime *string
+	TaskID        int64
+	RunIndex      int32
+}
+
+func (q *Queries) RecordReviewRunProcess(ctx context.Context, arg RecordReviewRunProcessParams) error {
+	_, err := q.db.Exec(ctx, recordReviewRunProcess,
+		arg.DaemonID,
+		arg.Pid,
+		arg.Pgid,
+		arg.ProcStartTime,
+		arg.TaskID,
+		arg.RunIndex,
+	)
+	return err
+}
+
+const registerDaemonInstance = `-- name: RegisterDaemonInstance :exec
+INSERT INTO daemon_instances (
+    daemon_id,
+    pid,
+    proc_start_time,
+    socket_path,
+    config_hash,
+    work_dir,
+    started_at,
+    heartbeat_at
+) VALUES (
+    $1,
+    $2,
+    $3,
+    $4,
+    $5,
+    $6,
+    $7,
+    $8
+)
+`
+
+type RegisterDaemonInstanceParams struct {
+	DaemonID      string
+	Pid           int32
+	ProcStartTime string
+	SocketPath    string
+	ConfigHash    string
+	WorkDir       string
+	StartedAt     time.Time
+	HeartbeatAt   time.Time
+}
+
+func (q *Queries) RegisterDaemonInstance(ctx context.Context, arg RegisterDaemonInstanceParams) error {
+	_, err := q.db.Exec(ctx, registerDaemonInstance,
+		arg.DaemonID,
+		arg.Pid,
+		arg.ProcStartTime,
+		arg.SocketPath,
+		arg.ConfigHash,
+		arg.WorkDir,
+		arg.StartedAt,
+		arg.HeartbeatAt,
+	)
+	return err
+}
+
+const stopDaemonInstance = `-- name: StopDaemonInstance :exec
+UPDATE daemon_instances
+SET stopped_at = $1
+WHERE daemon_id = $2
+  AND stopped_at IS NULL
+`
+
+type StopDaemonInstanceParams struct {
+	StoppedAt *time.Time
+	DaemonID  string
+}
+
+func (q *Queries) StopDaemonInstance(ctx context.Context, arg StopDaemonInstanceParams) error {
+	_, err := q.db.Exec(ctx, stopDaemonInstance, arg.StoppedAt, arg.DaemonID)
+	return err
+}
+
+const stopOtherDaemonInstances = `-- name: StopOtherDaemonInstances :exec
+UPDATE daemon_instances
+SET stopped_at = $1
+WHERE daemon_id <> $2
+  AND stopped_at IS NULL
+`
+
+type StopOtherDaemonInstancesParams struct {
+	StoppedAt       *time.Time
+	CurrentDaemonID string
+}
+
+func (q *Queries) StopOtherDaemonInstances(ctx context.Context, arg StopOtherDaemonInstancesParams) error {
+	_, err := q.db.Exec(ctx, stopOtherDaemonInstances, arg.StoppedAt, arg.CurrentDaemonID)
+	return err
 }
 
 const upsertReviewRun = `-- name: UpsertReviewRun :exec
@@ -135,6 +409,11 @@ INSERT INTO review_runs (
     run_index,
     prompt_path,
     model,
+    status,
+    daemon_id,
+    pid,
+    pgid,
+    proc_start_time,
     started_at,
     finished_at,
     printed,
@@ -147,26 +426,50 @@ INSERT INTO review_runs (
     $5,
     $6,
     $7,
-    $8
+    $8,
+    $9,
+    $10,
+    $11,
+    $12,
+    $13
 )
 ON CONFLICT (task_id, run_index) DO UPDATE SET
     prompt_path = EXCLUDED.prompt_path,
     model = EXCLUDED.model,
-    started_at = EXCLUDED.started_at,
+    status = EXCLUDED.status,
+    daemon_id = COALESCE(EXCLUDED.daemon_id, review_runs.daemon_id),
+    pid = CASE
+        WHEN EXCLUDED.status IN ('success', 'error', 'lost') THEN NULL
+        ELSE COALESCE(EXCLUDED.pid, review_runs.pid)
+    END,
+    pgid = CASE
+        WHEN EXCLUDED.status IN ('success', 'error', 'lost') THEN NULL
+        ELSE COALESCE(EXCLUDED.pgid, review_runs.pgid)
+    END,
+    proc_start_time = CASE
+        WHEN EXCLUDED.status IN ('success', 'error', 'lost') THEN NULL
+        ELSE COALESCE(EXCLUDED.proc_start_time, review_runs.proc_start_time)
+    END,
+    started_at = COALESCE(EXCLUDED.started_at, review_runs.started_at),
     finished_at = EXCLUDED.finished_at,
     printed = EXCLUDED.printed,
     error_text = EXCLUDED.error_text
 `
 
 type UpsertReviewRunParams struct {
-	TaskID     int64
-	RunIndex   int32
-	PromptPath string
-	Model      string
-	StartedAt  *time.Time
-	FinishedAt *time.Time
-	Printed    int32
-	ErrorText  *string
+	TaskID        int64
+	RunIndex      int32
+	PromptPath    string
+	Model         string
+	Status        string
+	DaemonID      *string
+	Pid           *int32
+	Pgid          *int32
+	ProcStartTime *string
+	StartedAt     *time.Time
+	FinishedAt    *time.Time
+	Printed       int32
+	ErrorText     *string
 }
 
 func (q *Queries) UpsertReviewRun(ctx context.Context, arg UpsertReviewRunParams) error {
@@ -175,6 +478,11 @@ func (q *Queries) UpsertReviewRun(ctx context.Context, arg UpsertReviewRunParams
 		arg.RunIndex,
 		arg.PromptPath,
 		arg.Model,
+		arg.Status,
+		arg.DaemonID,
+		arg.Pid,
+		arg.Pgid,
+		arg.ProcStartTime,
 		arg.StartedAt,
 		arg.FinishedAt,
 		arg.Printed,

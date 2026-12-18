@@ -155,8 +155,8 @@ func TestOpenRunsRuntimeGooseMigrationsIdempotently(t *testing.T) {
 	if err := first.pool.QueryRow(t.Context(), "SELECT COUNT(*) FROM goose_db_version WHERE version_id > 0").Scan(&versions); err != nil {
 		t.Fatalf("query goose_db_version: %v", err)
 	}
-	if versions != 1 {
-		t.Fatalf("applied goose migrations = %d, want 1", versions)
+	if versions != 2 {
+		t.Fatalf("applied goose migrations = %d, want 2", versions)
 	}
 
 	// Opening a second time on the already-migrated DB must succeed cleanly.
@@ -317,5 +317,181 @@ func TestDeleteTasksRemovesSelectedAndCascadesRuns(t *testing.T) {
 	}
 	if runCount != 2 {
 		t.Fatalf("review_runs count = %d, want 2 (deleted task runs should cascade)", runCount)
+	}
+}
+
+func TestDaemonRegistryAndAdvisoryLockExclusivity(t *testing.T) {
+	t.Parallel()
+
+	dsn := newTestDatabase(t)
+	st1, err := Open(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("Open(1): %v", err)
+	}
+	defer st1.Close()
+
+	st2, err := Open(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("Open(2): %v", err)
+	}
+	defer st2.Close()
+
+	const lockKey int64 = 424242
+	release1, ok1, err := st1.AcquireDaemonLock(t.Context(), lockKey)
+	if err != nil || !ok1 {
+		t.Fatalf("AcquireDaemonLock(1) = (%v, %v), want (true, nil)", ok1, err)
+	}
+	defer release1()
+
+	release2, ok2, err := st2.AcquireDaemonLock(t.Context(), lockKey)
+	if err != nil || ok2 {
+		if release2 != nil {
+			release2()
+		}
+		t.Fatalf("AcquireDaemonLock(2 while held) = (%v, %v), want (false, nil)", ok2, err)
+	}
+
+	if _, found, err := st1.GetActiveDaemon(t.Context()); err != nil || found {
+		t.Fatalf("GetActiveDaemon(empty) = (%v, %v), want (false, nil)", found, err)
+	}
+
+	started := time.Date(2026, time.May, 20, 12, 0, 0, 0, time.UTC)
+	want := DaemonInstance{
+		DaemonID:      "daemon-alpha",
+		PID:           99123,
+		ProcStartTime: "Wed May 20 12:00:00 2026",
+		SocketPath:    "/tmp/reviewer-bot/d.sock",
+		ConfigHash:    "abc123",
+		WorkDir:       "/tmp/work",
+		StartedAt:     started,
+		HeartbeatAt:   started,
+	}
+	if err := st1.RegisterDaemon(t.Context(), want); err != nil {
+		t.Fatalf("RegisterDaemon: %v", err)
+	}
+	hb := started.Add(15 * time.Second)
+	if err := st1.HeartbeatDaemon(t.Context(), want.DaemonID, hb); err != nil {
+		t.Fatalf("HeartbeatDaemon: %v", err)
+	}
+
+	got, found, err := st2.GetActiveDaemon(t.Context())
+	if err != nil || !found {
+		t.Fatalf("GetActiveDaemon: found=%v err=%v", found, err)
+	}
+	if got.DaemonID != want.DaemonID || got.PID != want.PID || got.SocketPath != want.SocketPath ||
+		got.ConfigHash != want.ConfigHash || !got.HeartbeatAt.Equal(hb) {
+		t.Fatalf("GetActiveDaemon = %+v, want %+v (hb=%v)", got, want, hb)
+	}
+
+	if err := st1.StopDaemon(t.Context(), want.DaemonID, hb.Add(time.Second)); err != nil {
+		t.Fatalf("StopDaemon: %v", err)
+	}
+	if _, found, err := st2.GetActiveDaemon(t.Context()); err != nil || found {
+		t.Fatalf("GetActiveDaemon(after stop) = (%v, %v), want (false, nil)", found, err)
+	}
+
+	release1()
+	release3, ok3, err := st2.AcquireDaemonLock(t.Context(), lockKey)
+	if err != nil || !ok3 {
+		t.Fatalf("AcquireDaemonLock(after release) = (%v, %v), want (true, nil)", ok3, err)
+	}
+	release3()
+}
+
+func TestReconcileStaleRunsHandlesPendingDeadPIDOrphanAndLeavesFinishedAlone(t *testing.T) {
+	t.Parallel()
+
+	dsn := newTestDatabase(t)
+	st, err := Open(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	base := time.Date(2026, time.May, 21, 10, 0, 0, 0, time.UTC)
+	if err := st.RegisterDaemon(t.Context(), DaemonInstance{
+		DaemonID:      "crashed-daemon",
+		PID:           11111,
+		ProcStartTime: "Thu May 21 10:00:00 2026",
+		SocketPath:    "/tmp/old.sock",
+		ConfigHash:    "old",
+		WorkDir:       "/tmp",
+		StartedAt:     base,
+		HeartbeatAt:   base,
+	}); err != nil {
+		t.Fatalf("RegisterDaemon(old): %v", err)
+	}
+
+	// Task 1: finished cleanly before crash — must NOT be touched.
+	tFinished := loop.RestoreTask(1, mustTestPR(t, 1, "acme", "app", 1, "Done", "maya"), base, []loop.Run{
+		loop.RestoreRun(prompt.Saved("p.md"), "claude-opus-5-5", base, base.Add(10*time.Second), 5, nil),
+	})
+	// Task 2: still queued (pending) when daemon crashed.
+	tPending := loop.RestoreTask(2, mustTestPR(t, 1, "other", "app", 2, "Queued", "theo"), base.Add(time.Minute), []loop.Run{
+		loop.RestoreRun(prompt.Saved("p.md"), "gemini-4-neon-xhigh", time.Time{}, time.Time{}, 0, nil),
+	})
+	// Task 3: running with two runs: run[0] dead/recycled PID, run[1] surviving orphan PID.
+	tRunning := loop.RestoreTask(3, mustTestPR(t, 1, "acme", "app", 3, "In flight", "priya"), base.Add(2*time.Minute), []loop.Run{
+		loop.RestoreRun(prompt.Saved("a.md"), "claude-opus-5-5", base.Add(2*time.Minute), time.Time{}, 12, nil),
+		loop.RestoreRun(prompt.Saved("b.md"), "gemini-4-neon-xhigh", base.Add(2*time.Minute), time.Time{}, 8, nil),
+	})
+
+	for _, tsk := range []loop.Task{tFinished, tPending, tRunning} {
+		if err := st.SaveTaskForDaemon(t.Context(), "crashed-daemon", tsk); err != nil {
+			t.Fatalf("SaveTaskForDaemon(%d): %v", tsk.ID(), err)
+		}
+	}
+	if err := st.RecordRunProcess(t.Context(), 3, 0, "crashed-daemon", loop.ProcessInfo{PID: 22222, PGID: 22222, StartTime: "DEAD_TS"}); err != nil {
+		t.Fatalf("RecordRunProcess(3[0]): %v", err)
+	}
+	if err := st.RecordRunProcess(t.Context(), 3, 1, "crashed-daemon", loop.ProcessInfo{PID: 33333, PGID: 33333, StartTime: "ALIVE_TS"}); err != nil {
+		t.Fatalf("RecordRunProcess(3[1]): %v", err)
+	}
+
+	var inspected []int
+	report, err := st.ReconcileStaleRuns(t.Context(), "new-daemon", func(pid int, startTime string) (bool, error) {
+		inspected = append(inspected, pid)
+		if pid == 33333 && startTime == "ALIVE_TS" {
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("ReconcileStaleRuns: %v", err)
+	}
+	if report.LostRuns != 3 || report.LostQueued != 1 || report.KilledOrphans != 1 || len(report.TaskIDs) != 2 {
+		t.Fatalf("report = %+v, want LostRuns=3 LostQueued=1 KilledOrphans=1 len(TaskIDs)=2", report)
+	}
+	if len(inspected) != 2 || inspected[0] != 22222 || inspected[1] != 33333 {
+		t.Fatalf("inspected PIDs = %v, want [22222 33333]", inspected)
+	}
+
+	// Old daemon instance should now be marked stopped.
+	if _, found, err := st.GetActiveDaemon(t.Context()); err != nil || found {
+		t.Fatalf("GetActiveDaemon after reconcile = (%v, %v), want (false, nil)", found, err)
+	}
+
+	loaded, _, err := st.LoadTasks(t.Context())
+	if err != nil {
+		t.Fatalf("LoadTasks: %v", err)
+	}
+	if len(loaded) != 3 {
+		t.Fatalf("len(loaded) = %d, want 3", len(loaded))
+	}
+	if loaded[0].Status() != loop.StatusSuccess {
+		t.Fatalf("finished task 1 status = %s, want success", loaded[0].Status())
+	}
+	for _, lostTask := range loaded[1:] {
+		if lostTask.Status() != loop.StatusError {
+			t.Fatalf("lost task %d status = %s, want error", lostTask.ID(), lostTask.Status())
+		}
+		for idx, run := range lostTask.Runs() {
+			if !errors.Is(run.Err(), ErrLostRun) {
+				t.Errorf("task %d run[%d] err = %v, want errors.Is(_, ErrLostRun)", lostTask.ID(), idx, run.Err())
+			}
+		}
+	}
+	if got := loaded[2].Runs()[1].Err().Error(); !errors.Is(loaded[2].Runs()[1].Err(), ErrLostRun) || got == "" {
+		t.Fatalf("orphan run error = %q, want non-empty ErrLostRun", got)
 	}
 }

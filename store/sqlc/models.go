@@ -8,15 +8,32 @@ import (
 	"time"
 )
 
+type DaemonInstance struct {
+	DaemonID      string
+	Pid           int32
+	ProcStartTime string
+	SocketPath    string
+	ConfigHash    string
+	WorkDir       string
+	StartedAt     time.Time
+	HeartbeatAt   time.Time
+	StoppedAt     *time.Time
+}
+
 type ReviewRun struct {
-	TaskID     int64
-	RunIndex   int32
-	PromptPath string
-	Model      string
-	StartedAt  *time.Time
-	FinishedAt *time.Time
-	Printed    int32
-	ErrorText  *string
+	TaskID        int64
+	RunIndex      int32
+	PromptPath    string
+	Model         string
+	StartedAt     *time.Time
+	FinishedAt    *time.Time
+	Printed       int32
+	ErrorText     *string
+	Status        string
+	DaemonID      *string
+	Pid           *int32
+	Pgid          *int32
+	ProcStartTime *string
 }
 
 type ReviewTask struct {

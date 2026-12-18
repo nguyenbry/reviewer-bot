@@ -72,11 +72,12 @@ func (m *model) noteChanges(before, t loop.Task) {
 	}
 }
 
-// runName names a run by its model, and by its prompt when the task has several.
+// runName names a run by its model, and by its prompt when the task or bot has
+// several prompts.
 func (m model) runName(t loop.Task, run loop.Run) string {
 	look := lookOf(run.Model())
 	name := tint(look.color, look.glyph+" "+run.Model())
-	if len(t.Runs()) > 1 {
+	if len(t.Runs()) > 1 || len(m.prompts) > 1 {
 		name += tint(slate500, " "+run.Prompt().Name())
 	}
 	return name

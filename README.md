@@ -15,12 +15,13 @@ go run . --demo
 - **GitHub PR readiness trigger** — baselines open PRs on startup, then queues newly opened non-draft PRs and draft → ready transitions using conditional `ETag` (`304 Not Modified`) polling.
 - **Multi-CLI weighted routing** — supports `agy` (`gemini-4-neon-xhigh`), `claude` (`claude-opus-5-5`, `xhigh`), and `codex` (`gpt-6.3-astra`, `xhigh`) behind a single `loop.Runner` interface.
 - **Startup preflight & auto re-proportionalization** — concurrently checks which configured CLIs are available on `PATH` (crashing if zero are available, re-proportionalizing weights via GCD for the remaining CLIs) and verifies `gh` authentication + repository access before opening the TUI.
-- **Bounded concurrency, dedup & process-tree kills (`x`)** — in-memory FIFO queue with active idempotency deduplication, full Unix process-tree (`SIGSTOP` + rescan + `SIGKILL` across `setpgid`/`setsid` descendants) cleanup on timeout, quit, or manual per-task kill (`x`), 5-line ephemeral trailing progress tail per running task, and 4 KiB bounded stderr capture.
+- **Bounded concurrency, dedup & granular process-tree kills (`x`)** — in-memory FIFO queue with active idempotency deduplication, full Unix process-tree (`SIGSTOP` + rescan + `SIGKILL` across `setpgid`/`setsid` descendants) cleanup on timeout, daemon stop, or manual kill (`x` lets you kill either an entire PR task or an individual running prompt run without disturbing sibling runs on the same PR), 5-line ephemeral trailing progress tail per running task, and 4 KiB bounded stderr capture.
 - **Optional second prompt** — set `CLAUDE_PROMPT_FILE_2` to review every pull request with two prompts at once, each on its own randomly picked model.
 - **Night sky and color themes (`z`, `t`)** — every running review is a lantern that bursts into a firework when it succeeds, in six color themes.
 - **Interactive bot questions & approvals (`i`)** — `agy` (`agy acp --stdio`) and `claude` (`--input-format stream-json --permission-prompts host`) can pause mid-run to ask questions or request command approval (such as posting a GitHub review under a sandboxed Workspace admin policy). Pending requests appear as an amber waiting banner/chip on the dashboard; press `i` to approve/deny (`y`/`n`), choose numbered options (`1`–`9`), or type a custom reply (`c`).
-- **Interactive PR picker (`p`)** — lists all PRs (open, draft, merged, closed) in descending PR-number order, paginating seamlessly as you press `↓` with optimistic next-page prefetching near the bottom of the list.
-- **PostgreSQL history & wipe pane (`d`)** — requires `DATABASE_URL` at startup, probes connectivity, runs embedded `goose` migrations automatically before opening the TUI, persists completed reviews via `pgx/v5` + `sqlc` so the **Reviews**, **Models**, and **Sky** views repopulate across restarts, and provides a multi-select **Wipe Review History** pane (`d`) for bookkeeping cleanup.
+- **Interactive PR picker (`p`)** — lists all PRs (open, draft, merged, closed) in descending PR-number order, paginating seamlessly as you press `↓` with optimistic next-page prefetching near the bottom of the list. When multiple prompts are configured, lets you choose all prompts (default) or any individual prompt (`tab` to cycle presets, `1`–`9` to toggle).
+- **Background daemon + reattachable TUI** — separates the long-lived backend (`daemon/`) from the Bubble Tea TUI frontend over a local Unix domain socket. Running `go run .` attaches to an existing daemon (restoring running tasks, trailing output, and pending `i` questions) or auto-starts one detached. Press `q` to either **detach** (`d`, keeping reviews and polling running) or **stop & kill** (`x`). If a daemon crashes or your machine reboots, Postgres tracks live run state + verified `(pid, proc_start_time)` so startup safely terminates any orphaned subprocesses and marks interrupted runs clearly as `lost`.
+- **PostgreSQL history & wipe pane (`d`)** — requires `DATABASE_URL` at startup, probes connectivity, runs embedded `goose` migrations automatically before opening the TUI, persists daemon registrations and live review lifecycles via `pgx/v5` + `sqlc` so the **Reviews**, **Models**, and **Sky** views repopulate across restarts, and provides a multi-select **Wipe Review History** pane (`d`) for bookkeeping cleanup.
 
 ## Supported CLIs
 
@@ -95,9 +96,13 @@ Both runs work on the same pull request at the same time, so have each prompt as
 4. **Run:**
 
    ```bash
-   just run
+   just run                 # attach to the running daemon, or start it detached and attach
    # or
-   go run .
+   go run .                 # default: auto-start detached daemon + attach TUI
+   go run . --daemon        # run the headless backend daemon in the foreground
+   go run . --attach        # attach TUI to an already-running daemon (error if none)
+   go run . --status        # print live daemon PID, uptime, repos, and task counts
+   go run . --stop          # stop the running daemon and kill any active review tasks
    ```
 
 ## The dashboard
@@ -137,7 +142,14 @@ The colors are made for a dark terminal with 24-bit color.
 - `d` — open the **Wipe Review History** pane to select and delete saved review rows
 - `z` — show the sky; press it again (or `esc`) to come back
 - `t` — switch to the next theme, here or on the sky screen
-- `q` / `ctrl+c` — quit and kill any running task process trees
+- `q` — open the **Leave reviewer-bot** modal (`d` to detach and keep the daemon/reviews running, `x` to stop the daemon and kill running task trees, `esc` to cancel)
+- `ctrl+c` — detach the TUI immediately without stopping the background daemon
+
+### Leave Modal (`q`)
+- `d` / `1` — detach the TUI while keeping the daemon, GitHub poller, and active reviews running
+- `x` / `2` — stop the daemon, terminate all active review process trees, flush Postgres, and exit
+- `↑` / `↓` or `k` / `j` + `enter` — choose an action
+- `esc` / `q` — stay attached and return to the dashboard
 
 ### Bot Questions
 - `↑` / `↓` or `k` / `j` — choose an option
@@ -149,18 +161,20 @@ The colors are made for a dark terminal with 24-bit color.
 - `esc` / `q` — return to the dashboard (leaving pending questions queued)
 
 ### Kill Running Tasks
-- `↑` / `↓` or `k` / `j` — move cursor across running tasks
-- `space` — toggle selection on the highlighted running task
+- `↑` / `↓` or `k` / `j` — move across running PR tasks and (for multi-prompt PRs) their individual running prompt runs
+- `space` — toggle selection on the highlighted PR task (all its running runs) or individual run
 - `a` — toggle select all / none
-- `enter` / `x` / `backspace` — kill selected running task(s) (or the highlighted task if none are checked)
+- `enter` / `x` / `backspace` — kill selected target(s) (or the highlighted task / single run if none are checked)
 - `esc` / `q` — return to the dashboard
 
 ### PR Picker
 - `↑` / `↓` or `k` / `j` — move cursor
 - `space` — toggle selection on the highlighted PR
 - `a` — toggle select all / none
+- `tab` — cycle prompt selection (all prompts → prompt 1 → prompt 2 → …) when multiple prompts are configured
+- `1`–`9` — toggle individual configured prompts on/off (at least one remains selected)
 - `r` — refresh open PRs from GitHub
-- `enter` — enqueue selected PRs (or the highlighted PR if none are checked)
+- `enter` — enqueue selected PRs (or the highlighted PR if none are checked) with the selected prompt(s)
 - `esc` / `q` — return to the dashboard
 
 ### Wipe Review History

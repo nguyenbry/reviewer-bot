@@ -345,3 +345,46 @@ func TestDescendantSetFindsDetachedBranchesAndExcludesSelf(t *testing.T) {
 		t.Errorf("self pgid 10 must never be targeted: %v", pgids)
 	}
 }
+
+func TestKillVerifiedProcessTreeRefusesMismatchedStartTimeAndKillsMatchingProcess(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = killProcessTree(pid)
+		_ = cmd.Wait()
+	})
+
+	startTime := ProcessStartTime(pid)
+	if startTime == "" {
+		t.Fatalf("ProcessStartTime(%d) = empty, want timestamp", pid)
+	}
+	if !ProcessMatches(pid, startTime) {
+		t.Fatalf("ProcessMatches(%d, %q) = false, want true", pid, startTime)
+	}
+	if ProcessMatches(pid, "Mon Jan  1 00:00:00 1999") {
+		t.Fatalf("ProcessMatches matched bogus start time")
+	}
+
+	killed, err := KillVerifiedProcessTree(pid, "Mon Jan  1 00:00:00 1999")
+	if err != nil || killed {
+		t.Fatalf("KillVerifiedProcessTree(mismatched) = (%v, %v), want (false, nil)", killed, err)
+	}
+	if !ProcessMatches(pid, startTime) {
+		t.Fatalf("process %d should still be alive after mismatched start time check", pid)
+	}
+
+	killed, err = KillVerifiedProcessTree(pid, startTime)
+	if err != nil || !killed {
+		t.Fatalf("KillVerifiedProcessTree(matched) = (%v, %v), want (true, nil)", killed, err)
+	}
+	_ = cmd.Wait()
+	if ProcessMatches(pid, startTime) {
+		t.Fatalf("process %d still matched after KillVerifiedProcessTree", pid)
+	}
+}

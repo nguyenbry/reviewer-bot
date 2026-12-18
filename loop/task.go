@@ -5,6 +5,7 @@
 package loop
 
 import (
+	"context"
 	"slices"
 	"time"
 
@@ -120,12 +121,29 @@ func (r Run) Err() error { return r.err }
 // RestoreRun rebuilds a persisted Run snapshot from storage. Negative printed
 // counts are clamped to zero and trailing ephemeral output is omitted.
 func RestoreRun(file prompt.File, model string, startedAt, finishedAt time.Time, printed int, err error) Run {
+	return RestoreRunWithOutput(file, model, startedAt, finishedAt, nil, printed, err)
+}
+
+// RestoreRunWithOutput rebuilds a Run snapshot including live ephemeral
+// trailing output lines (used when attaching a TUI to an active daemon).
+func RestoreRunWithOutput(
+	file prompt.File,
+	model string,
+	startedAt, finishedAt time.Time,
+	output []string,
+	printed int,
+	err error,
+) Run {
+	out := slices.Clone(output)
+	if len(out) > MaxTrailingOutputLines {
+		out = slices.Clone(out[len(out)-MaxTrailingOutputLines:])
+	}
 	return Run{
 		startedAt:  startedAt,
 		finishedAt: finishedAt,
 		prompt:     file,
 		model:      model,
-		output:     nil,
+		output:     out,
 		printed:    max(0, printed),
 		err:        err,
 	}
@@ -209,6 +227,26 @@ func (t Task) snapshot() Task {
 	return t
 }
 
+// KillTarget identifies either every running run of a task (RunIndex < 0) or
+// one specific prompt run within that task (RunIndex >= 0).
+type KillTarget struct {
+	TaskID   uint64
+	RunIndex int
+}
+
+// KillTask returns a KillTarget targeting every running run of taskID.
+func KillTask(taskID uint64) KillTarget {
+	return KillTarget{TaskID: taskID, RunIndex: -1}
+}
+
+// KillRun returns a KillTarget targeting only runIndex of taskID.
+func KillRun(taskID uint64, runIndex int) KillTarget {
+	return KillTarget{TaskID: taskID, RunIndex: runIndex}
+}
+
+// IsWholeTask reports whether k targets the entire task rather than one run.
+func (k KillTarget) IsWholeTask() bool { return k.RunIndex < 0 }
+
 // Event is emitted by Loop to observers (such as the TUI and logger).
 type Event interface {
 	isLoopEvent()
@@ -244,3 +282,48 @@ type PollSucceededEvent struct {
 }
 
 func (PollSucceededEvent) isLoopEvent() {}
+
+// ProcessInfo identifies an OS subprocess spawned for a single review run so
+// crash recovery can verify or safely reap orphaned processes without PID reuse
+// mistakes.
+type ProcessInfo struct {
+	PID       int
+	PGID      int
+	StartTime string
+}
+
+// ProcessStartedEvent signals that a running task's CLI subprocess has started.
+type ProcessStartedEvent struct {
+	TaskID   uint64
+	RunIndex int
+	Process  ProcessInfo
+}
+
+func (ProcessStartedEvent) isLoopEvent() {}
+
+type processObserverKey struct{}
+
+// WithProcessObserver attaches fn to ctx so a Runner implementation can report
+// the OS process identity of the subprocess it starts.
+func WithProcessObserver(ctx context.Context, fn func(ProcessInfo)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, processObserverKey{}, fn)
+}
+
+// HasProcessObserver reports whether ctx carries a process observer.
+func HasProcessObserver(ctx context.Context) bool {
+	fn, ok := ctx.Value(processObserverKey{}).(func(ProcessInfo))
+	return ok && fn != nil
+}
+
+// NotifyProcessStarted delivers info to any process observer attached to ctx.
+func NotifyProcessStarted(ctx context.Context, info ProcessInfo) {
+	if info.PID <= 0 {
+		return
+	}
+	if fn, ok := ctx.Value(processObserverKey{}).(func(ProcessInfo)); ok && fn != nil {
+		fn(info)
+	}
+}

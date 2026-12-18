@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
@@ -188,7 +189,19 @@ func runProcess(
 		cmd.Stderr = stderr
 	}
 
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", label, err)
+	}
+	if cmd.Process != nil && loop.HasProcessObserver(ctx) {
+		pid := cmd.Process.Pid
+		loop.NotifyProcessStarted(ctx, loop.ProcessInfo{
+			PID:       pid,
+			PGID:      pid,
+			StartTime: ProcessStartTime(pid),
+		})
+	}
+
+	err := cmd.Wait()
 	if stdoutWriter != nil {
 		stdoutWriter.Flush()
 	}
@@ -218,7 +231,7 @@ func runProcess(
 		}
 	}
 
-	return fmt.Errorf("start %s: %w", label, err)
+	return fmt.Errorf("wait %s: %w", label, err)
 }
 
 // runInteractiveProcess executes name with args inside its own process group
@@ -260,6 +273,14 @@ func runInteractiveProcess(
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", label, err)
+	}
+	if cmd.Process != nil && loop.HasProcessObserver(ctx) {
+		pid := cmd.Process.Pid
+		loop.NotifyProcessStarted(ctx, loop.ProcessInfo{
+			PID:       pid,
+			PGID:      pid,
+			StartTime: ProcessStartTime(pid),
+		})
 	}
 
 	var closeOnce sync.Once

@@ -2,12 +2,14 @@ package main
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nguyenbry/reviewer-bot/loop"
+	"github.com/nguyenbry/reviewer-bot/store"
 )
 
 // taskGroups sorts tasks by what they need from the viewer: running in the
@@ -182,7 +184,7 @@ func (m model) runningCard(t loop.Task, width int, budget *outputBudget) []strin
 
 		row := "  " + tint(look.color, branch) + m.runMark(t, run) + " " +
 			pad(bold(tint(look.color.mix(white, glow), look.glyph+" "+run.Model())), modelWidth)
-		if len(runs) > 1 {
+		if len(runs) > 1 || len(m.prompts) > 1 {
 			row += strings.Repeat(" ", promptGap) + pad(tint(slate400.mix(white, glow), run.Prompt().Name()), promptWidth)
 		}
 		if m.hasPendingQuestion(t.ID(), i) {
@@ -289,7 +291,11 @@ func (m model) finishedRows(t loop.Task, width int) []string {
 		}
 		look := lookOf(run.Model())
 		row := "  " + tint(look.color, "╰─ ") + m.runName(t, run)
-		lines = append(lines, fit(row+"  "+tint(rose, m.breaking(run)), width))
+		errColor := rose
+		if errors.Is(run.Err(), store.ErrLostRun) {
+			errColor = amber
+		}
+		lines = append(lines, fit(row+"  "+tint(errColor, m.breaking(run)), width))
 	}
 	return lines
 }

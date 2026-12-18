@@ -160,16 +160,7 @@ func (h *historyPane) syncScroll(total, visibleRows int) {
 }
 
 func (m model) historyPanel(l layout, g taskGroups) []string {
-	rows := l.taskRows
-	if l.lowerRows > 0 {
-		rows += l.lowerRows + panelFrameRows
-	}
-	if m.lastPollErr != nil {
-		rows++
-	}
-	if len(m.questions) > 0 {
-		rows++
-	}
+	rows := m.fullPanelRows(l)
 
 	items := g.finished
 	hint := "no saved reviews"

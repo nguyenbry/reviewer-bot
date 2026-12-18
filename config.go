@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/daemon"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
@@ -137,6 +138,23 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		codexWeight:    codexWeight,
 		palette:        theme,
 	}, nil
+}
+
+func (c appConfig) configHash() string {
+	repoNames := make([]string, 0, len(c.repos))
+	for _, r := range c.repos {
+		repoNames = append(repoNames, r.FullName())
+	}
+	return daemon.ConfigFingerprint{
+		Repos:          repoNames,
+		PromptFiles:    c.promptFiles,
+		PollInterval:   c.pollInterval,
+		MaxConcurrency: c.maxConcurrency,
+		TaskTimeout:    c.taskTimeout,
+		AgyWeight:      c.agyWeight,
+		ClaudeWeight:   c.claudeWeight,
+		CodexWeight:    c.codexWeight,
+	}.Hash()
 }
 
 func requireDatabaseURL(getenv func(string) string, key string) (string, error) {

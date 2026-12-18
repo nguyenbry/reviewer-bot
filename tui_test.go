@@ -130,12 +130,18 @@ func newRig(t *testing.T, width, height int) *rig {
 	r := &rig{t: t, ahead: ahead, m: newModel(modelConfig{
 		loadPRPage:     func(uint64, int, bool) tea.Cmd { return func() tea.Msg { return nil } },
 		enqueuePRs:     nil,
-		killTasks:      func([]uint64) tea.Cmd { return func() tea.Msg { return nil } },
+		killTasks:      func([]loop.KillTarget) tea.Cmd { return func() tea.Msg { return nil } },
 		answerQuestion: func(uint64, loop.Answer) tea.Cmd { return func() tea.Msg { return nil } },
 		deleteTasks: func(ids []uint64) tea.Cmd {
 			return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: int64(len(ids)), err: nil} }
 		},
-		initialTasks: nil,
+		stopDaemon:         nil,
+		initialTasks:       nil,
+		initialQuestions:   nil,
+		initialLastPollAt:  time.Time{},
+		initialLastPollErr: nil,
+		daemonInfo:         nil,
+		prompts:            []string{"claude.md"},
 		shares: []loop.Share{
 			{Model: "gemini-4-neon-xhigh", Weight: 2, Total: 4},
 			{Model: "claude-opus-5-5", Weight: 1, Total: 4},
@@ -400,6 +406,12 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 			r.press("p")
 			r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 2, true), err: nil})
 		},
+		"picker multi-prompt": func(r *rig) {
+			r.m.prompts = []string{"claude.md", "claude_docs.md"}
+			r.press("p")
+			r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 2, true), err: nil})
+			r.press("tab")
+		},
 		"picker loading more": func(r *rig) {
 			r.press("p")
 			r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 2, true), err: nil})
@@ -435,6 +447,19 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 		"kill running": func(r *rig) {
 			r.m.tasks = tasks.m.tasks
 			r.press("x")
+			r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+		},
+		"kill multi-run": func(r *rig) {
+			r.m.prompts = []string{"claude.md", "claude_docs.md"}
+			prs := testPRs(t, long)
+			r.m.tasks = []loop.Task{
+				loop.RestoreTask(1, prs[0], r.m.now.Add(-2*time.Minute), []loop.Run{
+					loop.RestoreRun(prompt.Saved("prompts/claude.md"), "gemini-4-neon-xhigh", r.m.now.Add(-90*time.Second), time.Time{}, 10, nil),
+					loop.RestoreRun(prompt.Saved("prompts/claude_docs.md"), "claude-opus-5-5", r.m.now.Add(-90*time.Second), time.Time{}, 7, nil),
+				}),
+			}
+			r.press("x")
+			r.send(tea.KeyPressMsg{Code: tea.KeyDown})
 			r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
 		},
 		"questions empty": func(r *rig) {
@@ -488,6 +513,27 @@ func TestScreenFitsEveryTerminalSize(t *testing.T) {
 			r.press("i")
 			r.press("c")
 			r.m.inbox.input = "Only check migrations and API docs"
+		},
+		"quit modal": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.m.stopDaemon = func(bool) tea.Cmd { return func() tea.Msg { return daemonStoppedMsg{err: nil} } }
+			r.m.daemonInfo = &daemonBannerInfo{pid: 4242, startedAt: r.m.now.Add(-5 * time.Minute), configMismatch: false}
+			r.press("q")
+		},
+		"quit stopping": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.m.stopDaemon = func(bool) tea.Cmd { return func() tea.Msg { return daemonStoppedMsg{err: nil} } }
+			r.m.daemonInfo = &daemonBannerInfo{pid: 4242, startedAt: r.m.now.Add(-5 * time.Minute), configMismatch: false}
+			r.press("q")
+			r.press("x")
+		},
+		"daemon disconnected": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.send(daemonDisconnectedMsg{reason: "stopped by another client", err: nil})
+		},
+		"daemon config mismatch": func(r *rig) {
+			r.m.tasks = tasks.m.tasks
+			r.m.daemonInfo = &daemonBannerInfo{pid: 4242, startedAt: r.m.now.Add(-5 * time.Minute), configMismatch: true}
 		},
 	}
 	for name, enter := range states {
@@ -841,7 +887,7 @@ func TestModelInteractivePRPickerMultiSelectEnqueues(t *testing.T) {
 
 	var queued []trigger.PullRequest
 	r := newRig(t, 100, 28)
-	r.m.enqueuePRs = func(prs []trigger.PullRequest) tea.Cmd {
+	r.m.enqueuePRs = func(prs []trigger.PullRequest, _ []int) tea.Cmd {
 		return func() tea.Msg {
 			queued = append(queued, prs...)
 			return nil
@@ -1109,12 +1155,18 @@ func TestInitialTasksPopulateReviewsAndModelsOnStartup(t *testing.T) {
 	m := newModel(modelConfig{
 		loadPRPage:     nil,
 		enqueuePRs:     nil,
-		killTasks:      func([]uint64) tea.Cmd { return func() tea.Msg { return nil } },
+		killTasks:      func([]loop.KillTarget) tea.Cmd { return func() tea.Msg { return nil } },
 		answerQuestion: func(uint64, loop.Answer) tea.Cmd { return func() tea.Msg { return nil } },
 		deleteTasks: func(ids []uint64) tea.Cmd {
 			return func() tea.Msg { return tasksDeletedMsg{ids: ids, removed: int64(len(ids)), err: nil} }
 		},
-		initialTasks: initial,
+		stopDaemon:         nil,
+		initialTasks:       initial,
+		initialQuestions:   nil,
+		initialLastPollAt:  time.Time{},
+		initialLastPollErr: nil,
+		daemonInfo:         nil,
+		prompts:            []string{"review.md"},
 		shares: []loop.Share{
 			{Model: "gemini-4-neon-xhigh", Weight: 2, Total: 4},
 			{Model: "claude-opus-5-5", Weight: 1, Total: 4},
@@ -1272,9 +1324,9 @@ func TestKillPaneMultiSelectKillsSelectedRunningTasks(t *testing.T) {
 	// Let them sit quiet so the kill pane shows the quiet indicator too.
 	r.skip(quietAfter + 5*time.Second)
 
-	var killedBatches [][]uint64
-	r.m.killTasks = func(ids []uint64) tea.Cmd {
-		batch := slices.Clone(ids)
+	var killedBatches [][]loop.KillTarget
+	r.m.killTasks = func(targets []loop.KillTarget) tea.Cmd {
+		batch := slices.Clone(targets)
 		return func() tea.Msg {
 			killedBatches = append(killedBatches, batch)
 			return nil
@@ -1288,22 +1340,24 @@ func TestKillPaneMultiSelectKillsSelectedRunningTasks(t *testing.T) {
 		t.Fatalf("screen = %v, want killScreen", r.m.screen)
 	}
 	paneView := strings.Join(r.lines(), "\n")
-	for _, want := range []string{"Kill Running Tasks", "0 selected · 3 running", "#101", "First running", "#102", "#103", "claude-opus-5-5", "quiet", "kill this one"} {
+	for _, want := range []string{"Kill Running Tasks", "0 selected · 6 running", "#101", "First running", "#102", "#103", "claude-opus-5-5", "quiet", "kill PR #101 (2 runs)"} {
 		if !strings.Contains(paneView, want) {
 			t.Errorf("kill pane missing %q:\n%s", want, paneView)
 		}
 	}
 
-	// Select #101 (index 0), skip #102, move to #103 (index 2) and select it.
+	// Select #101 whole-task header (row 0), step past #101's 2 runs and #102's header + 2 runs
+	// to #103's whole-task header (row 6), and select it.
 	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
-	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
-	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	for range 6 {
+		r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
 	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
-	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "2 selected · 3 running") || !strings.Contains(view, "kill 2") {
-		t.Errorf("expected 2 selected in kill pane:\n%s", view)
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "4 selected · 6 running") || !strings.Contains(view, "kill 4 runs") {
+		t.Errorf("expected 4 selected runs across 2 tasks in kill pane:\n%s", view)
 	}
 
-	// Press enter to kill selected IDs (tasks[0] and tasks[2]) and return to dashboard.
+	// Press enter to kill selected targets (tasks[0] and tasks[2]) and return to dashboard.
 	cmd := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if r.m.screen != dashboardScreen {
 		t.Fatalf("screen = %v, want dashboardScreen after enter", r.m.screen)
@@ -1313,9 +1367,9 @@ func TestKillPaneMultiSelectKillsSelectedRunningTasks(t *testing.T) {
 	}
 	cmd()
 
-	wantIDs := []uint64{r.m.tasks[0].ID(), r.m.tasks[2].ID()}
-	if len(killedBatches) != 1 || !slices.Equal(killedBatches[0], wantIDs) {
-		t.Fatalf("killed batches = %v, want [%v]", killedBatches, wantIDs)
+	wantTargets := []loop.KillTarget{loop.KillTask(r.m.tasks[0].ID()), loop.KillTask(r.m.tasks[2].ID())}
+	if len(killedBatches) != 1 || !slices.Equal(killedBatches[0], wantTargets) {
+		t.Fatalf("killed batches = %v, want [%v]", killedBatches, wantTargets)
 	}
 	r.skip(drawInTime)
 	if feed := strings.Join(r.panel("Activity"), "\n"); !strings.Contains(feed, "killing 2 running tasks") {
@@ -1329,8 +1383,8 @@ func TestKillPaneMultiSelectKillsSelectedRunningTasks(t *testing.T) {
 		t.Fatal("expected killTasks cmd for highlighted task")
 	}
 	singleCmd()
-	if len(killedBatches) != 2 || !slices.Equal(killedBatches[1], []uint64{r.m.tasks[0].ID()}) {
-		t.Fatalf("single kill batch = %v, want [%d]", killedBatches[1], r.m.tasks[0].ID())
+	if len(killedBatches) != 2 || !slices.Equal(killedBatches[1], []loop.KillTarget{loop.KillTask(r.m.tasks[0].ID())}) {
+		t.Fatalf("single kill batch = %v, want [KillTask(%d)]", killedBatches[1], r.m.tasks[0].ID())
 	}
 }
 
@@ -1427,5 +1481,249 @@ func TestQuestionInboxShowsBannerAndSubmitsPermissionAndCustomAnswers(t *testing
 
 	if len(sent) != 2 || sent[0].id != 10 || sent[0].ans.OptionID != "allow" || sent[1].id != 11 || sent[1].ans.Text != "Only SQL" {
 		t.Fatalf("delivered answers = %+v, want [10:allow, 11:Only SQL]", sent)
+	}
+}
+
+func TestQuitModalDetachesOrStopsDaemonCleanly(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 100, 30)
+	stopCalled := 0
+	stopKillArg := false
+	r.m.stopDaemon = func(killRunning bool) tea.Cmd {
+		stopCalled++
+		stopKillArg = killRunning
+		return func() tea.Msg { return daemonStoppedMsg{err: nil} }
+	}
+	r.m.daemonInfo = &daemonBannerInfo{pid: 9876, startedAt: r.m.now.Add(-2 * time.Minute), configMismatch: false}
+
+	// Pressing q opens quitScreen rather than immediately exiting.
+	cmd := r.press("q")
+	if cmd != nil || r.m.screen != quitScreen {
+		t.Fatalf("after q: screen=%v cmd=%v, want quitScreen and nil cmd", r.m.screen, cmd)
+	}
+	r.skip(drawInTime)
+	view := strings.Join(r.lines(), "\n")
+	for _, want := range []string{"Leave reviewer-bot", "Detach TUI", "Stop daemon"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("quit modal missing %q:\n%s", want, view)
+		}
+	}
+
+	// Esc cancels back to dashboard.
+	r.send(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if r.m.screen != dashboardScreen {
+		t.Fatalf("after esc: screen=%v, want dashboardScreen", r.m.screen)
+	}
+
+	// Re-open and press 'd' -> detaches immediately without calling stopDaemon.
+	r.press("q")
+	detachCmd := r.press("d")
+	if detachCmd == nil {
+		t.Fatal("expected tea.Quit cmd on 'd'")
+	}
+	if _, ok := detachCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("detach cmd did not emit tea.QuitMsg")
+	}
+	if stopCalled != 0 {
+		t.Fatalf("stopDaemon called %d times on detach, want 0", stopCalled)
+	}
+
+	// Re-open and press 'x' -> invokes stopDaemon(true), enters stopping state, quits on daemonStoppedMsg.
+	r.m.screen = dashboardScreen
+	r.press("q")
+	stopCmd := r.press("x")
+	if stopCmd == nil || !r.m.quit.stopping || stopCalled != 1 || !stopKillArg {
+		t.Fatalf("after x: stopping=%v stopCalled=%d killArg=%v", r.m.quit.stopping, stopCalled, stopKillArg)
+	}
+	quitCmd := r.send(stopCmd())
+	if quitCmd == nil {
+		t.Fatal("expected tea.Quit after daemonStoppedMsg{err: nil}")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("daemonStoppedMsg did not emit tea.QuitMsg")
+	}
+}
+
+func TestRemoteTasksDeletedAndDisconnectBanner(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 100, 30)
+	prs := testPRs(t, "First PR", "Second PR")
+	r.m.tasks = []loop.Task{
+		loop.RestoreTask(1, prs[0], r.m.now.Add(-5*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("p.md"), "claude-opus-5-5", r.m.now.Add(-4*time.Minute), r.m.now.Add(-3*time.Minute), 4, nil),
+		}),
+		loop.RestoreTask(2, prs[1], r.m.now.Add(-2*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("p.md"), "gemini-4-neon-xhigh", r.m.now.Add(-2*time.Minute), r.m.now.Add(-time.Minute), 4, nil),
+		}),
+	}
+	r.m.taskIndex = map[uint64]int{1: 0, 2: 1}
+
+	r.send(remoteTasksDeletedMsg{ids: []uint64{1}})
+	if len(r.m.tasks) != 1 || r.m.tasks[0].ID() != 2 {
+		t.Fatalf("tasks after remote delete = %+v, want only task 2", r.m.tasks)
+	}
+
+	r.send(daemonDisconnectedMsg{reason: "stopped by another client", err: nil})
+	if r.m.daemonErr == nil {
+		t.Fatal("expected daemonErr to be set on disconnect")
+	}
+	view := strings.Join(r.lines(), "\n")
+	if !strings.Contains(view, "daemon disconnected") || !strings.Contains(view, "stopped by another client") {
+		t.Errorf("dashboard missing disconnect banner:\n%s", view)
+	}
+}
+
+func TestKillPaneKillsSingleRunOrWholeTaskForMultiPromptPR(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 32)
+	r.m.prompts = []string{"claude.md", "claude_docs.md"}
+	prs := testPRs(t, "Dual prompt PR", "Partially finished PR")
+	r.m.tasks = []loop.Task{
+		loop.RestoreTask(10, prs[0], r.m.now.Add(-2*time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/claude.md"), "gemini-4-neon-xhigh", r.m.now.Add(-90*time.Second), time.Time{}, 12, nil),
+			loop.RestoreRun(prompt.Saved("prompts/claude_docs.md"), "claude-opus-5-5", r.m.now.Add(-90*time.Second), time.Time{}, 8, nil),
+		}),
+		loop.RestoreTask(11, prs[1], r.m.now.Add(-time.Minute), []loop.Run{
+			loop.RestoreRun(prompt.Saved("prompts/claude.md"), "gpt-6.3-astra", r.m.now.Add(-50*time.Second), r.m.now.Add(-10*time.Second), 9, nil),
+			loop.RestoreRun(prompt.Saved("prompts/claude_docs.md"), "claude-opus-5-5", r.m.now.Add(-50*time.Second), time.Time{}, 4, nil),
+		}),
+	}
+	r.m.taskIndex = map[uint64]int{10: 0, 11: 1}
+
+	var batches [][]loop.KillTarget
+	r.m.killTasks = func(targets []loop.KillTarget) tea.Cmd {
+		b := slices.Clone(targets)
+		return func() tea.Msg {
+			batches = append(batches, b)
+			return nil
+		}
+	}
+
+	// Open kill pane: cursor starts on PR #101 whole-task header.
+	r.press("x")
+	r.skip(drawInTime)
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "kill PR #101 (2 runs)") {
+		t.Fatalf("expected whole-task kill hint on header:\n%s", view)
+	}
+
+	// Move down twice onto run 1 (claude_docs.md) of PR #101 and hit enter -> kills ONLY run 1.
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown})
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "kill claude_docs.md") {
+		t.Fatalf("expected single-run kill hint:\n%s", view)
+	}
+	cmd1 := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd1 == nil {
+		t.Fatal("expected killTasks cmd for single run")
+	}
+	cmd1()
+	if len(batches) != 1 || !slices.Equal(batches[0], []loop.KillTarget{loop.KillRun(10, 1)}) {
+		t.Fatalf("single-run kill batch = %+v, want [KillRun(10, 1)]", batches)
+	}
+	r.skip(drawInTime)
+	if feed := strings.Join(r.panel("Activity"), "\n"); !strings.Contains(feed, "(claude_docs.md)") {
+		t.Errorf("activity feed missing prompt name for single-run kill:\n%s", feed)
+	}
+
+	// Re-open, select ONLY run 0 of PR #101 -> header shows partial selection '◐';
+	// then also select run 1 of PR #102 (cursor must skip PR #102's finished run 0).
+	r.press("x")
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown}) // PR #101 run 0
+	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	if view := strings.Join(r.lines(), "\n"); !strings.Contains(view, "◐") {
+		t.Errorf("expected partial selection glyph ◐ on PR #101 header:\n%s", view)
+	}
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown}) // PR #101 run 1
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown}) // PR #102 header
+	r.send(tea.KeyPressMsg{Code: tea.KeyDown}) // skips finished run 0 -> lands on PR #102 run 1
+	r.send(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
+	cmd2 := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd2 == nil {
+		t.Fatal("expected killTasks cmd for multi-run selection")
+	}
+	cmd2()
+	wantSecond := []loop.KillTarget{loop.KillRun(10, 0), loop.KillTask(11)}
+	if len(batches) != 2 || !slices.Equal(batches[1], wantSecond) {
+		t.Fatalf("second kill batch = %+v, want %+v", batches[1], wantSecond)
+	}
+}
+
+func TestPickerPromptSelectionCyclesAndTogglesBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, 120, 28)
+	r.m.prompts = []string{"claude.md", "claude_docs.md"}
+	prs := testPRs(t, "First PR", "Second PR")
+	summaries := []trigger.Summary{
+		trigger.NewSummary(prs[0], false, r.m.now.Add(-5*time.Minute)),
+		trigger.NewSummary(prs[1], false, r.m.now.Add(-10*time.Minute)),
+	}
+
+	type call struct {
+		prs     []trigger.PullRequest
+		prompts []int
+	}
+	var calls []call
+	r.m.enqueuePRs = func(batch []trigger.PullRequest, promptIndices []int) tea.Cmd {
+		c := call{prs: slices.Clone(batch), prompts: slices.Clone(promptIndices)}
+		return func() tea.Msg {
+			calls = append(calls, c)
+			return nil
+		}
+	}
+
+	// Open picker -> defaults to both prompts enabled (nil indices).
+	r.press("p")
+	r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 0, false), err: nil})
+	r.skip(drawInTime)
+	view := strings.Join(r.lines(), "\n")
+	for _, want := range []string{"Prompts", "[1]", "claude.md", "[2]", "claude_docs.md", "prompts"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("multi-prompt picker missing %q:\n%s", want, view)
+		}
+	}
+
+	// Tab once -> prompt 0 only (claude.md); press enter -> enqueues with [0].
+	r.press("tab")
+	if v := strings.Join(r.lines(), "\n"); !strings.Contains(v, "review this one (claude.md)") {
+		t.Errorf("expected footer to show (claude.md):\n%s", v)
+	}
+	cmd1 := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd1 == nil {
+		t.Fatal("expected enqueuePRs cmd on first enter")
+	}
+	cmd1()
+	if len(calls) != 1 || !slices.Equal(calls[0].prompts, []int{0}) {
+		t.Fatalf("first enqueue = %+v, want prompts=[0]", calls)
+	}
+
+	// Re-open -> press '1' to toggle off prompt 0 (leaving only prompt 1);
+	// pressing '2' must NOT uncheck the sole remaining prompt!
+	r.press("p")
+	r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 0, false), err: nil})
+	r.press("1")
+	r.press("2") // ignored so at least one prompt stays selected
+	cmd2 := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd2 == nil {
+		t.Fatal("expected enqueuePRs cmd on second enter")
+	}
+	cmd2()
+	if len(calls) != 2 || !slices.Equal(calls[1].prompts, []int{1}) {
+		t.Fatalf("second enqueue = %+v, want prompts=[1]", calls)
+	}
+
+	// Re-open -> leave default (both prompts) and hit enter -> nil promptIndices (all prompts).
+	r.press("p")
+	r.send(prPageLoadedMsg{gen: r.m.picker.gen, page: 1, prefetch: false, data: trigger.NewPage(summaries, 0, false), err: nil})
+	cmd3 := r.send(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd3 == nil {
+		t.Fatal("expected enqueuePRs cmd on third enter")
+	}
+	cmd3()
+	if len(calls) != 3 || calls[2].prompts != nil {
+		t.Fatalf("third enqueue = %+v, want nil (all prompts)", calls[2])
 	}
 }

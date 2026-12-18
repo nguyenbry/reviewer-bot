@@ -81,13 +81,7 @@ func (m model) layout() layout {
 	if width >= marginMinWidth {
 		content = min(width-2*sideMargin, maxContentWidth)
 	}
-	room := height - fixedRows - panelFrameRows
-	if m.lastPollErr != nil {
-		room--
-	}
-	if len(m.questions) > 0 {
-		room--
-	}
+	room := height - fixedRows - panelFrameRows - m.bannerCount()
 	lower := 0
 	if room >= lowerMinRoom {
 		lower = min(max((room-panelFrameRows)/lowerShare, lowerMinRows), lowerMaxRows)
@@ -103,6 +97,30 @@ func (m model) layout() layout {
 		lowerRows: lower,
 		models:    content >= modelsMinWidth && lower >= len(m.shares),
 	}
+}
+
+func (m model) bannerCount() int {
+	n := 0
+	if m.daemonErr != nil {
+		n++
+	} else if m.daemonInfo != nil && m.daemonInfo.configMismatch {
+		n++
+	}
+	if m.lastPollErr != nil {
+		n++
+	}
+	if len(m.questions) > 0 {
+		n++
+	}
+	return n
+}
+
+func (m model) fullPanelRows(l layout) int {
+	rows := l.taskRows
+	if l.lowerRows > 0 {
+		rows += l.lowerRows + panelFrameRows
+	}
+	return rows + m.bannerCount()
 }
 
 func (m model) View() tea.View {
@@ -124,8 +142,16 @@ func (m model) View() tea.View {
 	case historyScreen:
 		lines = append(m.header(l, g), m.historyPanel(l, g)...)
 		lines = inset(append(lines, m.historyFooter(l.width, g)), l.margin)
+	case quitScreen:
+		lines = append(m.header(l, g), m.quitPanel(l, g)...)
+		lines = inset(append(lines, m.quitFooter(l.width)), l.margin)
 	case dashboardScreen:
 		lines = m.header(l, g)
+		if m.daemonErr != nil {
+			lines = append(lines, m.daemonDisconnectedBanner(l.width))
+		} else if m.daemonInfo != nil && m.daemonInfo.configMismatch {
+			lines = append(lines, m.daemonConfigMismatchBanner(l.width))
+		}
 		if m.lastPollErr != nil {
 			lines = append(lines, m.pollErrorBanner(l.width))
 		}
@@ -444,6 +470,8 @@ func (m model) footer(width int, g taskGroups) string {
 	)
 	right := tint(slate600.mix(emerald, dimmed+swing*math.Sin(m.seconds()*breath)), "●") + tint(slate400, " listening")
 	switch {
+	case m.daemonErr != nil:
+		right = tint(rose, "▲ disconnected")
 	case m.lastPollErr != nil:
 		right = tint(rose, "▲ poll error")
 	case len(g.running) > 0:

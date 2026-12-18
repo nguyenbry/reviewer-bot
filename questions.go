@@ -88,16 +88,7 @@ func (m model) hasPendingQuestion(taskID uint64, runIndex int) bool {
 }
 
 func (m model) questionPanel(l layout) []string {
-	rows := l.taskRows
-	if l.lowerRows > 0 {
-		rows += l.lowerRows + panelFrameRows
-	}
-	if m.lastPollErr != nil {
-		rows++
-	}
-	if len(m.questions) > 0 {
-		rows++
-	}
+	rows := m.fullPanelRows(l)
 
 	hint := "none waiting"
 	if n := len(m.questions); n > 0 {

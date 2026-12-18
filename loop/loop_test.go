@@ -906,3 +906,223 @@ func TestLoopInteractiveQuestionAnswerAndKillCleanup(t *testing.T) {
 		t.Fatalf("PR #11 = (status=%s err=%v), want error with ErrKilled", doneByPR[11].Status(), doneByPR[11].Runs()[0].Err())
 	}
 }
+
+var errUnexpectedAnswer = errors.New("unexpected answer")
+
+func TestLoopKillSingleRunLeavesSiblingRunRunningAndResolvesOnlyItsQuestion(t *testing.T) {
+	t.Parallel()
+
+	p1 := testPromptAt(t, "review.md")
+	p2 := testPromptAt(t, "docs.md")
+
+	asked := make(chan Question, 4)
+	resolved := make(chan uint64, 4)
+	finished := make(chan Task, 2)
+
+	runner := interactiveFunc(func(ctx context.Context, _ trigger.PullRequest, _ func(string), ask AskFunc) error {
+		ans, err := ask(ctx, PromptRequest{
+			Kind:  InteractionPermission,
+			Title: "Approve run",
+			Body:  "gh api",
+			Options: []Option{
+				{ID: "allow", Label: "Allow", Description: ""},
+			},
+			AllowFreeText: false,
+		})
+		if err != nil {
+			return err
+		}
+		if ans.OptionID != "allow" {
+			return errUnexpectedAnswer
+		}
+		return nil
+	})
+
+	src := &fakeSource{
+		mu: sync.Mutex{},
+		polls: []pollResult{
+			{prs: []trigger.PullRequest{mustPR(t, 55)}, err: nil},
+		},
+		idx: 0,
+	}
+	l, err := New(src, runner, Config{
+		Prompts:        []prompt.File{p1, p2},
+		PollInterval:   time.Hour,
+		MaxConcurrency: 1,
+		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
+		OnEvent: func(ev Event) {
+			switch e := ev.(type) {
+			case QuestionAskedEvent:
+				asked <- e.Question
+			case QuestionResolvedEvent:
+				resolved <- e.ID
+			case TaskUpdatedEvent:
+				if e.Task.Status() == StatusSuccess || e.Task.Status() == StatusError {
+					finished <- e.Task
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- l.Run(ctx) }()
+
+	qByRun := make(map[int]Question, 2)
+	for range 2 {
+		select {
+		case q := <-asked:
+			qByRun[q.RunIndex()] = q
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for both runs to ask questions")
+		}
+	}
+
+	// Kill ONLY run 0 while run 1 stays paused on its question.
+	if !l.KillTargets(ctx, KillRun(qByRun[0].TaskID(), 0)) {
+		t.Fatal("KillTargets returned false")
+	}
+
+	// Run 0's question must resolve immediately without resolving run 1's question.
+	select {
+	case rid := <-resolved:
+		if rid != qByRun[0].ID() {
+			t.Fatalf("resolved question id = %d, want run 0 question %d", rid, qByRun[0].ID())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for killed run's question to resolve")
+	}
+
+	select {
+	case rid := <-resolved:
+		t.Fatalf("sibling run 1 question %d resolved unexpectedly", rid)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Answer run 1's question -> run 1 finishes cleanly with nil error.
+	if !l.Answer(ctx, qByRun[1].ID(), Answer{OptionID: "allow", Text: ""}) {
+		t.Fatal("Answer(run 1) returned false")
+	}
+
+	var done Task
+	select {
+	case done = <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for task completion")
+	}
+
+	cancel()
+	<-runDone
+
+	runs := done.Runs()
+	if len(runs) != 2 {
+		t.Fatalf("len(runs) = %d, want 2", len(runs))
+	}
+	if !errors.Is(runs[0].Err(), ErrKilled) {
+		t.Fatalf("run[0].Err() = %v, want ErrKilled", runs[0].Err())
+	}
+	if runs[1].Status() != StatusSuccess || runs[1].Err() != nil {
+		t.Fatalf("run[1] = (status=%s err=%v), want success", runs[1].Status(), runs[1].Err())
+	}
+}
+
+func TestLoopEnqueueWithPromptsSelectsConfiguredSubset(t *testing.T) {
+	t.Parallel()
+
+	p1 := testPromptAt(t, "review.md")
+	p2 := testPromptAt(t, "docs.md")
+
+	var (
+		mu       sync.Mutex
+		seenByPR = make(map[int][]string)
+	)
+	doneCh := make(chan Task, 3)
+
+	runner := promptRecordingRunner{
+		model: "claude-opus-5-5",
+		fn: func(pr trigger.PullRequest, file prompt.File) error {
+			mu.Lock()
+			seenByPR[pr.Number()] = append(seenByPR[pr.Number()], file.Name())
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	l, err := New(&fakeSource{mu: sync.Mutex{}, polls: nil, idx: 0}, runner, Config{
+		Prompts:        []prompt.File{p1, p2},
+		PollInterval:   time.Hour,
+		MaxConcurrency: 3,
+		TaskTimeout:    5 * time.Second,
+		InitialNextID:  0,
+		OnEvent: func(ev Event) {
+			if u, ok := ev.(TaskUpdatedEvent); ok && (u.Task.Status() == StatusSuccess || u.Task.Status() == StatusError) {
+				doneCh <- u.Task
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- l.Run(ctx) }()
+
+	l.EnqueueWithPrompts(ctx, []trigger.PullRequest{mustPR(t, 1)}, nil)
+	l.EnqueueWithPrompts(ctx, []trigger.PullRequest{mustPR(t, 2)}, []int{0})
+	l.EnqueueWithPrompts(ctx, []trigger.PullRequest{mustPR(t, 3)}, []int{1})
+
+	for range 3 {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for prompt-subset tasks")
+		}
+	}
+
+	cancel()
+	<-runDone
+
+	mu.Lock()
+	defer mu.Unlock()
+	slices.Sort(seenByPR[1])
+	if !slices.Equal(seenByPR[1], []string{"docs.md", "review.md"}) {
+		t.Errorf("PR #1 prompts = %v, want both prompts", seenByPR[1])
+	}
+	if !slices.Equal(seenByPR[2], []string{"review.md"}) {
+		t.Errorf("PR #2 prompts = %v, want [review.md]", seenByPR[2])
+	}
+	if !slices.Equal(seenByPR[3], []string{"docs.md"}) {
+		t.Errorf("PR #3 prompts = %v, want [docs.md]", seenByPR[3])
+	}
+}
+
+type promptRecordingRunner struct {
+	model string
+	fn    func(pr trigger.PullRequest, file prompt.File) error
+}
+
+func (r promptRecordingRunner) Model() string { return r.model }
+
+func (r promptRecordingRunner) Run(_ context.Context, pr trigger.PullRequest, file prompt.File, _ func(string)) error {
+	return r.fn(pr, file)
+}
+
+func testPromptAt(t *testing.T, name string) prompt.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte("Review PR."), 0o600); err != nil {
+		t.Fatalf("write prompt %s: %v", name, err)
+	}
+	pf, err := prompt.Open(path)
+	if err != nil {
+		t.Fatalf("prompt.Open(%s): %v", name, err)
+	}
+	return pf
+}

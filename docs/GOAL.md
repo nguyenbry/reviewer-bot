@@ -26,7 +26,7 @@ A task is kicked off for a triggered PR and runs one local process per prompt fi
   codex exec --dangerously-bypass-approvals-and-sandbox --ephemeral --skip-git-repo-check --model gpt-6.3-astra -c model_reasoning_effort="xhigh" --json "The PR number is <pr-number>. You're running in the `codex exec` mode. <message>"
   ```
   Connects stdin directly to `os.DevNull`, streams stdout JSONL (`thread.started`, `item.started`, `item.completed`, `turn.completed`, `turn.failed`) through `lineWriter` into concise progress lines, captures bounded 4 KiB stderr, and fails on `turn.failed` or an `ERROR:` prefixed final `agent_message`.
-- **Timeout, quit & per-task process-tree kill (`task/kill.go`):** Shared `runProcess` sets `SysProcAttr{Setpgid: true}`, a `cmd.Cancel` calling `killProcessTree(pid)` (which freezes discovered descendants and their PGIDs via `SIGSTOP`, re-scans `ps -axo pid=,ppid=,pgid=` once to catch mid-signal forks, and sends `SIGKILL` to every process group and PID including `setsid()` / new-PGID children), and `cmd.WaitDelay` so timeouts, `q` quit, or manual `Loop.Kill(ctx, ids...)` kills the entire subprocess tree cleanly. Cancel causes (`loop.ErrKilled`) propagate cleanly via `context.Cause(ctx)`.
+- **Timeout, quit & granular process-tree kill (`task/kill.go`):** Shared `runProcess` sets `SysProcAttr{Setpgid: true}`, a `cmd.Cancel` calling `killProcessTree(pid)` (which freezes discovered descendants and their PGIDs via `SIGSTOP`, re-scans `ps -axo pid=,ppid=,pgid=` once to catch mid-signal forks, and sends `SIGKILL` to every process group and PID including `setsid()` / new-PGID children), and `cmd.WaitDelay` so timeouts, daemon shutdown, or manual `Loop.KillTargets(ctx, targets...)` kills either a whole task (`KillTask`) or a single prompt run (`KillRun`, leaving sibling runs of the same PR running and immediately resolving only that run's pending question). Cancel causes (`loop.ErrKilled`) propagate cleanly via `context.Cause(ctx)`.
 - **Status from process lifecycle & exit code:**
   - **Pending** — waiting in the in-memory queue for an available concurrency slot.
   - **Running** — currently executing (no exit code yet).
@@ -41,6 +41,23 @@ A task is kicked off for a triggered PR and runs one local process per prompt fi
 - Active idempotency deduplication skips duplicate triggers when a task for the same `<owner>/<name>#<number>` is already `Pending` or `Running`.
 - `Run` derives `Status()` from its timestamps and error, and `Task` derives its status and duration from its runs, so impossible states cannot be represented. A task fails if any of its runs failed.
 - Emits `TaskUpdatedEvent`, `TaskSkippedEvent`, `PollFailedEvent`, and `PollSucceededEvent`; drains in-flight workers cleanly on `ctx` cancellation.
+
+### Background Daemon & Reattachable Frontend (`daemon/`, `client_tui.go`, `quit.go`)
+
+`reviewer-bot` cleanly splits the long-lived backend daemon from the Bubble Tea TUI frontend inside a single binary:
+
+- **Daemon backend (`daemon/server.go`):** Runs detached (`Setsid: true`) or in the foreground via `--daemon`. Owns `store.Store`, `trigger.Poller`, `loop.Loop`, active CLI subprocesses, interactive question state, and serialized Postgres writes with bounded retry/backoff. Coordinates singleton ownership per `DATABASE_URL` with a local `flock` lockfile plus a session-scoped PostgreSQL advisory lock (`pg_try_advisory_lock`).
+- **Local Unix domain socket NDJSON IPC (`daemon/protocol.go`, `daemon/client.go`):** Serves full-state `Snapshot`s on `subscribe` (including active running tasks, trailing 5-line output, pending interactive questions, poll status, and crash reconciliation reports) and streams live `EventMessage` updates to one or more attached TUIs simultaneously, plus command RPCs (`status`, `list_pr_page`, `enqueue`, `kill_tasks`, `answer_question`, `delete_tasks`, `shutdown`).
+- **CLI modes (`main.go`):**
+  - Default (`go run .`): probes the local socket and Postgres `daemon_instances` table (`GetActiveDaemon`), reattaching immediately if a daemon is alive or spawning `--daemon` detached under `flock` (surfacing the daemon log tail immediately on early startup failure).
+  - `--daemon`: runs the backend headless in the foreground (handles `SIGINT`/`SIGTERM`, logs structured output to stderr or `--log-file`).
+  - `--attach`: attaches TUI to an existing daemon without spawning one.
+  - `--status` / `--stop`: inspect or cleanly stop the running daemon (killing active subprocess trees and flushing Postgres before returning).
+  - `--demo`: standalone in-process TUI with zero DB/daemon/token setup.
+- **Quit UX (`quit.go`):** Pressing `q` opens the **Leave reviewer-bot** modal offering **Detach TUI** (`d`/`1`, keeping the daemon and all active reviews running) or **Stop daemon & kill active tasks** (`x`/`2`, calling `Shutdown(killRunning: true)`). Pressing `ctrl+c` safely detaches without killing running reviews.
+- **Crash & lost-run recovery (`store/migrations/00002_daemon_lifecycle.sql`, `store.ReconcileStaleRuns`):**
+  - Postgres persists `daemon_instances` (`daemon_id`, `pid`, `proc_start_time`, `socket_path`, `config_hash`, heartbeats, `stopped_at`) and tracks live `review_runs` lifecycle transitions (`pending`, `running`, `success`, `error`, `lost`) plus the OS subprocess `(pid, pgid, proc_start_time)` captured via `loop.ProcessStartedEvent` and `task.ProcessStartTime`.
+  - When a fresh daemon boots after an earlier daemon crashed or the machine rebooted (strictly after acquiring the PostgreSQL advisory lock), `ReconcileStaleRuns` marks stale `pending`/`running` rows as `lost` (`store.ErrLostRun`), verifies any recorded `(pid, proc_start_time)` via `task.KillVerifiedProcessTree` (immune to PID recycling) to terminate surviving orphaned subprocesses, and reports recovered lost runs to the TUI on attach.
 
 ### Configuration, Persistence & TUI (`config.go`, `store/`, `main.go`, `tui.go`, `history.go`)
 
@@ -65,7 +82,7 @@ A task is kicked off for a triggered PR and runs one local process per prompt fi
 - Fades sink into the terminal's own background color, which the TUI asks for at startup.
 - Reviews are grouped as running, queued, then finished. A finished task folds into one row and glows for two seconds; failed runs keep their error. GitHub errors show in a banner until a check succeeds.
 - Pull request titles and authors come from GitHub, so `PullRequest.WithTitle` and `PullRequest.WithAuthor` turn control characters into spaces before they reach the terminal. Each task row shows its author's badge, and a finished row shows when the task started, on a 12-hour clock.
-- Interactive PR picker (`p`): lists all pull requests (`state=all`, descending PR number) via `Poller.ListPage` without mutating poller state, paginating as you scroll down, optimistically prefetching and caching the next page when moving downward into the final 3% of loaded rows (minimum 2 rows), showing an inline loading/retry state if the bottom is reached before the fetch finishes, and submitting selected PRs on `enter` into `Loop.Enqueue` so the normal FIFO queue, `MAX_CONCURRENCY` cap, and active idempotency deduplication apply.
+- Interactive PR picker (`p`): lists all pull requests (`state=all`, descending PR number) via `Poller.ListPage` without mutating poller state, paginating as you scroll down, optimistically prefetching and caching the next page when moving downward into the final 3% of loaded rows (minimum 2 rows), showing an inline loading/retry state if the bottom is reached before the fetch finishes, optionally choosing all configured prompts or any subset (`tab` preset cycle / `1`–`9` toggle), and submitting selected PRs on `enter` into `Loop.EnqueueWithPrompts` so the normal FIFO queue, `MAX_CONCURRENCY` cap, and active idempotency deduplication apply.
 
 ### Ephemeral Trailing Output per Running Task
 

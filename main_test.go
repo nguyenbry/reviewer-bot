@@ -13,8 +13,10 @@ import (
 
 	"github.com/charmbracelet/colorprofile"
 
+	"github.com/nguyenbry/reviewer-bot/daemon"
 	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/prompt"
+	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/task"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
@@ -227,5 +229,100 @@ func TestDemoRunsWithoutAnySetup(t *testing.T) {
 	s.close()
 	if _, err := os.Stat(s.prompts[0].String()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("demo prompt file after close: err = %v, want it removed", err)
+	}
+}
+
+func TestRemoteTUIAttachesDetachesReattachesAndStopsDaemon(t *testing.T) {
+	t.Parallel()
+
+	repo, err := trigger.ParseRepo("acme/app")
+	if err != nil {
+		t.Fatalf("ParseRepo: %v", err)
+	}
+	pr, err := trigger.NewPullRequest(repo, 77)
+	if err != nil {
+		t.Fatalf("NewPullRequest: %v", err)
+	}
+	router, err := loop.NewWeightedRouter(loop.WeightedOption{Runner: task.NewEchoRunner(), Weight: 1})
+	if err != nil {
+		t.Fatalf("NewWeightedRouter: %v", err)
+	}
+	paths := daemon.PathsInDir(t.TempDir(), "remote-tui-e2e")
+	cfg := appConfig{
+		databaseURL:    "postgres://postgres:postgres@127.0.0.1:5432/reviewer_bot?sslmode=disable",
+		githubToken:    "pat",
+		repos:          []trigger.Repo{repo},
+		pollInterval:   time.Hour,
+		maxConcurrency: 1,
+		taskTimeout:    5 * time.Second,
+		promptFiles:    []string{"prompts/claude.md"},
+		agyWeight:      defaultAgyWeight,
+		claudeWeight:   defaultClaudeWeight,
+		codexWeight:    defaultCodexWeight,
+		palette:        palettes[0],
+	}
+
+	srv, err := daemon.NewServer(daemon.ServerConfig{
+		DaemonID:        "daemon-tui-test",
+		SocketPath:      paths.SocketPath,
+		ConfigHash:      cfg.configHash(),
+		WorkDir:         t.TempDir(),
+		AdvisoryLockKey: 99,
+		LockHeld:        false,
+		Repos:           []trigger.Repo{repo},
+		Shares:          router.Shares(),
+		MaxConcurrency:  1,
+		TaskTimeout:     5 * time.Second,
+		PollInterval:    time.Hour,
+		Skipped:         nil,
+		Source:          &stubSource{called: atomic.Int32{}, prs: []trigger.PullRequest{pr}},
+		Lister:          nil,
+		Router:          router,
+		Prompts:         []prompt.File{testPrompt(t)},
+		Store:           nil,
+		InitialTasks:    nil,
+		InitialNextID:   0,
+		Reconciled:      store.ReconcileReport{},
+		Logger:          nil,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srvCtx, cancelSrv := context.WithCancel(t.Context())
+	defer cancelSrv()
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(srvCtx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, stErr := daemon.NewClient(paths.SocketPath).Status(t.Context()); stErr == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	client := daemon.NewClient(paths.SocketPath)
+
+	// Session 1: attach and press q -> d (detach). Daemon must stay alive!
+	var out1 bytes.Buffer
+	if err := runRemoteTUI(t.Context(), client, cfg, true, bytes.NewBufferString("qd"), &out1, []string{"TERM=xterm-256color"}); err != nil {
+		t.Fatalf("runRemoteTUI(detach) error = %v", err)
+	}
+	if _, err := client.Status(t.Context()); err != nil {
+		t.Fatalf("daemon died after detach: %v", err)
+	}
+
+	// Session 2: reattach and press q -> x (stop daemon & kill active tasks). Daemon must exit cleanly!
+	var out2 bytes.Buffer
+	if err := runRemoteTUI(t.Context(), client, cfg, false, bytes.NewBufferString("qx"), &out2, []string{"TERM=xterm-256color"}); err != nil {
+		t.Fatalf("runRemoteTUI(stop) error = %v", err)
+	}
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("Server.Run() after stop error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for daemon to exit after q -> x")
 	}
 }
