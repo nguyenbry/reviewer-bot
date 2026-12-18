@@ -99,7 +99,7 @@ func (r *CodexRunner) Run(ctx context.Context, pr trigger.PullRequest, file prom
 		}
 	}
 
-	runErr := runProcess(ctx, r.binary, args, r.label(file), prEnv(pr), onStdout, &stderr)
+	runErr := runProcess(ctx, r.binary, args, r.label(file), prEnv(ctx, pr), onStdout, &stderr)
 	if runErr != nil {
 		detail := resultErrMsg
 		if detail == "" {

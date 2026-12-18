@@ -1,0 +1,31 @@
+[Unit]
+Description=reviewer-bot automated pull request review daemon
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=reviewer-bot
+Group=reviewer-bot
+WorkingDirectory=/var/lib/reviewer-bot
+EnvironmentFile=/etc/reviewer-bot/env
+RuntimeDirectory=reviewer-bot
+RuntimeDirectoryMode=0700
+StateDirectory=reviewer-bot
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/reviewer-bot --daemon --socket /run/reviewer-bot/daemon.sock
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=process
+
+# Basic hardening while still allowing git worktrees and CLI state in /var/lib/reviewer-bot and $HOME.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -6,14 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
 
-// repoPlaceholder stands for the pull request's owner/repo in a prompt file, so
-// one file serves every watched repo.
-const repoPlaceholder = "{{repo}}"
+const (
+	// repoPlaceholder stands for the pull request's owner/repo in a prompt file,
+	// so one file serves every watched repo.
+	repoPlaceholder = "{{repo}}"
+	// prPlaceholder stands for the pull request's integer number in a prompt file.
+	prPlaceholder = "{{pr}}"
+)
 
 var (
 	// ErrEmptyPath reports a missing prompt file path.
@@ -55,13 +60,14 @@ func (f File) Name() string { return filepath.Base(f.path) }
 func (f File) String() string { return f.path }
 
 // Render returns the full prompt for one run: the PR number and the runner's
-// invocation mode, then the file's text with repoPlaceholder filled in from pr.
+// invocation mode, then the file's text with {{repo}} and {{pr}} filled in.
 func (f File) Render(pr trigger.PullRequest, runningIn string) (string, error) {
 	msg, err := f.read()
 	if err != nil {
 		return "", err
 	}
 	msg = strings.ReplaceAll(msg, repoPlaceholder, pr.Repo().FullName())
+	msg = strings.ReplaceAll(msg, prPlaceholder, strconv.Itoa(pr.Number()))
 	return fmt.Sprintf("The PR number is %d. You're running in the `%s` mode. %s", pr.Number(), runningIn, msg), nil
 }
 

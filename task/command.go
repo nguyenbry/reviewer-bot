@@ -125,7 +125,7 @@ func (r *CommandRunner) Run(ctx context.Context, pr trigger.PullRequest, _ promp
 			emit(line)
 		}
 	}
-	return runProcess(ctx, r.name, r.args, r.Command(), prEnv(pr), onStdout, &stderr)
+	return runProcess(ctx, r.name, r.args, r.Command(), prEnv(ctx, pr), onStdout, &stderr)
 }
 
 func checkCLIAvailable(ctx context.Context, binary string) error {
@@ -136,20 +136,111 @@ func checkCLIAvailable(ctx context.Context, binary string) error {
 		buf:   bytes.Buffer{},
 		limit: maxStderrBytes,
 	}
-	if err := runProcess(ctx, binary, []string{"--version"}, binary+" --version", os.Environ(), nil, &stderr); err != nil {
+	if err := runProcess(ctx, binary, []string{"--version"}, binary+" --version", sanitizedBaseEnv(os.Environ()), nil, &stderr); err != nil {
 		return fmt.Errorf("%s: %w: %w", binary, ErrUnavailable, err)
 	}
 	return nil
 }
 
-func prEnv(pr trigger.PullRequest) []string {
-	return append(
-		os.Environ(),
+// allowedSubprocessEnvKeys enumerates the exact environment variables safe to
+// inherit into review CLI subprocesses. Daemon secrets such as DATABASE_URL,
+// GITHUB_TOKEN, GITHUB_APP_*, LINEAR_*, and SLACK_* are deliberately excluded
+// so untrusted PR code or prompts can never read them from the environment.
+var allowedSubprocessEnvKeys = map[string]struct{}{
+	"PATH":                           {},
+	"HOME":                           {},
+	"USER":                           {},
+	"LOGNAME":                        {},
+	"SHELL":                          {},
+	"TMPDIR":                         {},
+	"TEMP":                           {},
+	"TMP":                            {},
+	"TERM":                           {},
+	"COLORTERM":                      {},
+	"LANG":                           {},
+	"TZ":                             {},
+	"SSL_CERT_FILE":                  {},
+	"SSL_CERT_DIR":                   {},
+	"NODE_EXTRA_CA_CERTS":            {},
+	"HTTP_PROXY":                     {},
+	"HTTPS_PROXY":                    {},
+	"NO_PROXY":                       {},
+	"http_proxy":                     {},
+	"https_proxy":                    {},
+	"no_proxy":                       {},
+	"GOPATH":                         {},
+	"GOMODCACHE":                     {},
+	"GOCACHE":                        {},
+	"GOROOT":                         {},
+	"GOBIN":                          {},
+	"GOENV":                          {},
+	"GOFLAGS":                        {},
+	"CARGO_HOME":                     {},
+	"RUSTUP_HOME":                    {},
+	"NVM_DIR":                        {},
+	"PNPM_HOME":                      {},
+	"VOLTA_HOME":                     {},
+	"PYENV_ROOT":                     {},
+	"VIRTUAL_ENV":                    {},
+	"DOCKER_HOST":                    {},
+	"DOCKER_CONFIG":                  {},
+	"ANTHROPIC_API_KEY":              {},
+	"ANTHROPIC_BASE_URL":             {},
+	"ANTHROPIC_MODEL":                {},
+	"CLAUDE_CONFIG_DIR":              {},
+	"OPENAI_API_KEY":                 {},
+	"OPENAI_BASE_URL":                {},
+	"CODEX_HOME":                     {},
+	"GEMINI_API_KEY":                 {},
+	"AGY_ADC_AUTH":                   {},
+	"GOOGLE_APPLICATION_CREDENTIALS": {},
+	"GOOGLE_CLOUD_PROJECT":           {},
+	"GOOGLE_CLOUD_LOCATION":          {},
+}
+
+var allowedSubprocessEnvPrefixes = []string{
+	"LC_",
+	"XDG_",
+	"CLAUDE_CODE_",
+	"TESTCONTAINERS_",
+}
+
+func isAllowedSubprocessEnv(key string) bool {
+	if _, ok := allowedSubprocessEnvKeys[key]; ok {
+		return true
+	}
+	for _, prefix := range allowedSubprocessEnvPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizedBaseEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || !isAllowedSubprocessEnv(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func prEnv(ctx context.Context, pr trigger.PullRequest) []string {
+	env := append(
+		sanitizedBaseEnv(os.Environ()),
 		"REVIEW_BOT_REPO="+pr.Repo().FullName(),
 		"REVIEW_BOT_REPO_URL="+pr.Repo().URL(),
 		"REVIEW_BOT_REPO_ID="+strconv.FormatInt(pr.Repo().ID(), decimalBase),
 		"REVIEW_BOT_PR_NUMBER="+strconv.Itoa(pr.Number()),
 	)
+	if runEnv, ok := loop.RunEnvironmentFromContext(ctx); ok && len(runEnv.ExtraEnv) > 0 {
+		env = append(env, runEnv.ExtraEnv...)
+	}
+	return env
 }
 
 // runProcess executes name with args inside its own process group. Stdin is
@@ -174,6 +265,9 @@ func runProcess(
 		return killProcessTree(cmd.Process.Pid)
 	}
 	cmd.Env = env
+	if runEnv, ok := loop.RunEnvironmentFromContext(ctx); ok && runEnv.Dir != "" {
+		cmd.Dir = runEnv.Dir
+	}
 
 	var stdoutWriter *lineWriter
 	if onStdout != nil {
@@ -257,6 +351,9 @@ func runInteractiveProcess(
 		return killProcessTree(cmd.Process.Pid)
 	}
 	cmd.Env = env
+	if runEnv, ok := loop.RunEnvironmentFromContext(ctx); ok && runEnv.Dir != "" {
+		cmd.Dir = runEnv.Dir
+	}
 	if stderr != nil {
 		cmd.Stderr = stderr
 	}

@@ -76,9 +76,16 @@ func (r *AgyRunner) RunInteractive(
 	if err != nil {
 		return err
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = "."
+	cwd := ""
+	if runEnv, ok := loop.RunEnvironmentFromContext(ctx); ok && runEnv.Dir != "" {
+		cwd = runEnv.Dir
+	}
+	if cwd == "" {
+		var wdErr error
+		cwd, wdErr = os.Getwd()
+		if wdErr != nil {
+			cwd = "."
+		}
 	}
 
 	args := []string{
@@ -91,7 +98,7 @@ func (r *AgyRunner) RunInteractive(
 		limit: maxStderrBytes,
 	}
 
-	return runInteractiveProcess(ctx, r.binary, args, r.label(file), prEnv(pr), &stderr,
+	return runInteractiveProcess(ctx, r.binary, args, r.label(file), prEnv(ctx, pr), &stderr,
 		func(ctx context.Context, stdin io.WriteCloser, stdout io.Reader) error {
 			sess := newACPSession(stdin, stdout, emit, ask)
 			return sess.run(ctx, cwd, text)

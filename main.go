@@ -20,12 +20,15 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/nguyenbry/reviewer-bot/daemon"
+	"github.com/nguyenbry/reviewer-bot/githubapp"
 	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/notify"
 	"github.com/nguyenbry/reviewer-bot/prompt"
+	"github.com/nguyenbry/reviewer-bot/proxy"
 	"github.com/nguyenbry/reviewer-bot/store"
 	"github.com/nguyenbry/reviewer-bot/task"
 	"github.com/nguyenbry/reviewer-bot/trigger"
+	"github.com/nguyenbry/reviewer-bot/workspace"
 )
 
 const (
@@ -51,18 +54,20 @@ type taskHistoryStore interface {
 }
 
 var (
-	_ loop.Source            = (*trigger.Poller)(nil)
-	_ prLister               = (*trigger.Poller)(nil)
-	_ availableRunner        = (*task.CommandRunner)(nil)
-	_ availableRunner        = (*task.ClaudeRunner)(nil)
-	_ availableRunner        = (*task.AgyRunner)(nil)
-	_ availableRunner        = (*task.CodexRunner)(nil)
-	_ loop.InteractiveRunner = (*task.AgyRunner)(nil)
-	_ loop.InteractiveRunner = (*task.ClaudeRunner)(nil)
-	_ loop.Router            = (*loop.WeightedRouter)(nil)
-	_ taskHistoryStore       = (*store.Store)(nil)
-	_ daemon.HistoryStore    = (*store.Store)(nil)
-	_ daemon.PRLister        = (*trigger.Poller)(nil)
+	_ loop.Source              = (*trigger.Poller)(nil)
+	_ prLister                 = (*trigger.Poller)(nil)
+	_ availableRunner          = (*task.CommandRunner)(nil)
+	_ availableRunner          = (*task.ClaudeRunner)(nil)
+	_ availableRunner          = (*task.AgyRunner)(nil)
+	_ availableRunner          = (*task.CodexRunner)(nil)
+	_ loop.InteractiveRunner   = (*task.AgyRunner)(nil)
+	_ loop.InteractiveRunner   = (*task.ClaudeRunner)(nil)
+	_ loop.Router              = (*loop.WeightedRouter)(nil)
+	_ taskHistoryStore         = (*store.Store)(nil)
+	_ daemon.HistoryStore      = (*store.Store)(nil)
+	_ daemon.PRLister          = (*trigger.Poller)(nil)
+	_ daemon.WorkspacePreparer = (*workspace.Manager)(nil)
+	_ daemon.ProxyTokenIssuer  = (*proxy.Server)(nil)
 )
 
 func main() {
@@ -227,11 +232,18 @@ func runDaemonMode(socketOverride, logFilePath string) error {
 		return fmt.Errorf("load saved review history: %w", err)
 	}
 
+	tokenProvider, authMode, err := initGitHubAuth(sigCtx, cfg)
+	if err != nil {
+		logger.Error("github authentication preflight failed", "err", err)
+		return err
+	}
+
 	poller, err := trigger.NewPoller(trigger.Config{
-		Token:      cfg.githubToken,
-		Repos:      cfg.repos,
-		BaseURL:    "",
-		HTTPClient: nil,
+		Token:         "",
+		TokenProvider: tokenProvider,
+		Repos:         cfg.repos,
+		BaseURL:       "",
+		HTTPClient:    nil,
 	})
 	if err != nil {
 		logger.Error("github trigger init failed", "err", err)
@@ -251,13 +263,59 @@ func runDaemonMode(socketOverride, logFilePath string) error {
 		return err
 	}
 
-	ghCtx, cancelGH := context.WithTimeout(sigCtx, ghPreflightTimeout)
-	err = checkGHAccess(ghCtx, cfg.repos)
-	cancelGH()
+	proxySrv, err := proxy.Start(proxy.Config{
+		GitHubTokenProvider:     tokenProvider,
+		GitHubBaseURL:           "",
+		LinearAPIKey:            cfg.linearAPIKey,
+		LinearClientID:          cfg.linearClientID,
+		LinearClientSecret:      cfg.linearClientSecret,
+		LinearBaseURL:           "",
+		SlackUserToken:          cfg.slackUserToken,
+		SlackBotToken:           cfg.slackBotToken,
+		SlackAllowDMs:           cfg.slackAllowDMs,
+		SlackBaseURL:            "",
+		SlackFileHost:           "",
+		AllowInsecureFileScheme: false,
+		HTTPClient:              nil,
+	})
 	if err != nil {
-		logger.Error("gh access check failed", "err", err)
-		return err
+		logger.Error("start local mirror api proxy failed", "err", err)
+		return fmt.Errorf("start local mirror proxy: %w", err)
 	}
+	defer proxySrv.Close()
+	logger.Info("local mirror api proxy listening",
+		"url", proxySrv.BaseURL(),
+		"github_auth", authMode,
+		"disable_mcp", cfg.disableMCP,
+		"linear", cfg.linearAPIKey != "" || (cfg.linearClientID != "" && cfg.linearClientSecret != ""),
+		"slack", cfg.slackUserToken != "" || cfg.slackBotToken != "",
+		"slack_dms", cfg.slackAllowDMs,
+	)
+
+	var wsMgr daemon.WorkspacePreparer
+	if cfg.reposDir != "" {
+		mgr, wsErr := workspace.New(workspace.Config{
+			BaseDir:       cfg.reposDir,
+			TokenProvider: tokenProvider,
+			RemoteURL:     nil,
+		})
+		if wsErr != nil {
+			logger.Error("workspace manager init failed", "err", wsErr)
+			return fmt.Errorf("initialize workspace manager: %w", wsErr)
+		}
+		cleanCtx, cancelClean := context.WithTimeout(sigCtx, dbStartupTimeout)
+		cleaned, cleanErr := mgr.CleanupOrphanedWorktrees(cleanCtx)
+		cancelClean()
+		if cleanErr != nil {
+			logger.Warn("orphaned worktree sweep reported errors", "err", cleanErr)
+		}
+		if cleaned > 0 {
+			logger.Info("cleaned orphaned worktrees from previous run", "count", cleaned)
+		}
+		wsMgr = mgr
+	}
+
+	managedRouter := daemon.WrapRouter(router, wsMgr, proxySrv)
 
 	skippedDTOs := make([]daemon.SkippedCLIDTO, 0, len(skipped))
 	for _, s := range skipped {
@@ -267,8 +325,18 @@ func runDaemonMode(socketOverride, logFilePath string) error {
 		})
 	}
 	workDir, _ := os.Getwd()
-	notifier := notify.NewDispatcher(nil, cfg.notifications, func(notifyErr error) {
-		logger.Warn("desktop notification failed", "err", notifyErr)
+
+	notifySenders := []notify.Sender{notify.NewDefaultSender()}
+	if cfg.slackBotToken != "" && cfg.slackNotifyChannel != "" {
+		slackSender, slackErr := notify.NewSlackSender(cfg.slackBotToken, cfg.slackNotifyChannel, nil)
+		if slackErr != nil {
+			logger.Error("slack notifier init failed", "err", slackErr)
+			return fmt.Errorf("initialize slack notifier: %w", slackErr)
+		}
+		notifySenders = append(notifySenders, slackSender)
+	}
+	notifier := notify.NewDispatcher(notify.NewMultiSender(notifySenders...), cfg.notifications, func(notifyErr error) {
+		logger.Warn("notification delivery failed", "err", notifyErr)
 	})
 	defer notifier.Close()
 
@@ -287,7 +355,7 @@ func runDaemonMode(socketOverride, logFilePath string) error {
 		Skipped:         skippedDTOs,
 		Source:          poller,
 		Lister:          poller,
-		Router:          router,
+		Router:          managedRouter,
 		Prompts:         prompts,
 		Store:           historyStore,
 		InitialTasks:    initialTasks,
@@ -440,11 +508,57 @@ func openPrompts(paths []string) ([]prompt.File, error) {
 	return files, nil
 }
 
+func initGitHubAuth(ctx context.Context, cfg appConfig) (func(context.Context) (string, error), string, error) {
+	ghCtx, cancel := context.WithTimeout(ctx, ghPreflightTimeout)
+	defer cancel()
+
+	if cfg.useGitHubApp() {
+		var pemBytes []byte
+		if cfg.githubAppPrivateKeyPath != "" {
+			raw, err := os.ReadFile(cfg.githubAppPrivateKeyPath)
+			if err != nil {
+				return nil, "", fmt.Errorf("read GITHUB_APP_PRIVATE_KEY_PATH %q: %w", cfg.githubAppPrivateKeyPath, err)
+			}
+			pemBytes = raw
+		} else {
+			pemBytes = []byte(cfg.githubAppPrivateKey)
+		}
+
+		ghApp, err := githubapp.New(githubapp.Config{
+			AppID:          cfg.githubAppID,
+			InstallationID: cfg.githubAppInstallationID,
+			PrivateKeyPEM:  pemBytes,
+			BaseURL:        "",
+			HTTPClient:     nil,
+			Now:            nil,
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("initialize github app auth: %w", err)
+		}
+		if err := ghApp.Preflight(ghCtx, cfg.repos); err != nil {
+			return nil, "", err
+		}
+		return ghApp.Token, "github-app", nil
+	}
+
+	if cfg.reposDir != "" {
+		if err := checkGitHubTokenAccess(ghCtx, cfg.githubToken, cfg.repos); err != nil {
+			return nil, "", err
+		}
+	} else {
+		if err := checkGHAccess(ghCtx, cfg.repos); err != nil {
+			return nil, "", err
+		}
+	}
+	staticToken := cfg.githubToken
+	return func(context.Context) (string, error) { return staticToken, nil }, "pat", nil
+}
+
 // enabledRunners returns every runner whose configured weight is above 0.
 func enabledRunners(cfg appConfig) []runnerCandidate {
 	all := []runnerCandidate{
 		{runner: task.NewAgyRunner(), weight: cfg.agyWeight},
-		{runner: task.NewClaudeRunner(), weight: cfg.claudeWeight},
+		{runner: task.NewClaudeRunnerWithOptions(task.ClaudeOptions{DisableMCP: cfg.disableMCP}), weight: cfg.claudeWeight},
 		{runner: task.NewCodexRunner(), weight: cfg.codexWeight},
 	}
 	return slices.DeleteFunc(all, func(c runnerCandidate) bool { return c.weight == 0 })

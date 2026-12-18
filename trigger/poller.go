@@ -54,12 +54,14 @@ func (e *APIError) Error() string {
 // Unwrap allows matching with errors.Is(err, ErrGitHubAPI).
 func (e *APIError) Unwrap() error { return ErrGitHubAPI }
 
-// Config configures a GitHub PR Poller.
+// Config configures a GitHub PR Poller. Set either TokenProvider (for
+// dynamically refreshed GitHub App installation tokens) or a static Token.
 type Config struct {
-	Token      string
-	Repos      []Repo
-	BaseURL    string
-	HTTPClient *http.Client
+	Token         string
+	TokenProvider func(context.Context) (string, error)
+	Repos         []Repo
+	BaseURL       string
+	HTTPClient    *http.Client
 }
 
 type repoState struct {
@@ -76,7 +78,7 @@ type repoState struct {
 // ListPage reads only immutable config fields and is safe to call concurrently
 // with Poll.
 type Poller struct {
-	token           string
+	tokenProvider   func(context.Context) (string, error)
 	baseURL         *url.URL
 	client          *http.Client
 	configuredRepos []Repo
@@ -85,9 +87,13 @@ type Poller struct {
 
 // NewPoller validates cfg and builds a Poller.
 func NewPoller(cfg Config) (*Poller, error) {
-	token := strings.TrimSpace(cfg.Token)
-	if token == "" {
-		return nil, ErrEmptyToken
+	tokenProvider := cfg.TokenProvider
+	if tokenProvider == nil {
+		token := strings.TrimSpace(cfg.Token)
+		if token == "" {
+			return nil, ErrEmptyToken
+		}
+		tokenProvider = func(context.Context) (string, error) { return token, nil }
 	}
 	if len(cfg.Repos) == 0 {
 		return nil, ErrEmptyRepos
@@ -129,7 +135,7 @@ func NewPoller(cfg Config) (*Poller, error) {
 	}
 
 	return &Poller{
-		token:           token,
+		tokenProvider:   tokenProvider,
 		baseURL:         parsedBase,
 		client:          client,
 		configuredRepos: configured,
@@ -294,12 +300,16 @@ func (p *Poller) fetchRepoPRPage(ctx context.Context, repo Repo, page, pageSize 
 		page,
 	)
 
+	tok, err := p.tokenProvider(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("fetch github token for %s: %w", repo.FullName(), err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("build request for %s: %w", repo.FullName(), err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Authorization", "Bearer "+p.token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "reviewer-bot")
 
@@ -338,12 +348,16 @@ func (p *Poller) fetchOpenPRs(ctx context.Context, repo Repo, etag string) ([]gh
 	multiPage := false
 
 	for page := range maxPages {
+		tok, err := p.tokenProvider(ctx)
+		if err != nil {
+			return nil, "", false, fmt.Errorf("fetch github token for %s: %w", repo.FullName(), err)
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nextURL, nil)
 		if err != nil {
 			return nil, "", false, fmt.Errorf("build request for %s: %w", repo.FullName(), err)
 		}
 		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("Authorization", "Bearer "+p.token)
+		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 		req.Header.Set("User-Agent", "reviewer-bot")
 		if page == 0 && etag != "" {

@@ -26,18 +26,33 @@ const (
 // an ERROR: prefixed final response, or an unhandled permission prompt.
 var ErrClaudeResult = errors.New("claude reported error")
 
+// ClaudeOptions configures optional ClaudeRunner flags.
+type ClaudeOptions struct {
+	DisableMCP bool
+}
+
 // ClaudeRunner runs `claude -p --dangerously-skip-permissions --model
 // claude-opus-5-5 --effort xhigh --input-format stream-json --output-format
 // stream-json --verbose --permission-prompts host` over bidirectional NDJSON so
 // progress lines stream into the TUI and any host permission prompt or
 // AskUserQuestion control_request can be answered interactively.
 type ClaudeRunner struct {
-	binary string
+	binary     string
+	disableMCP bool
 }
 
 // NewClaudeRunner returns a ClaudeRunner that runs claude from PATH.
 func NewClaudeRunner() *ClaudeRunner {
-	return &ClaudeRunner{binary: claudeBinary}
+	return NewClaudeRunnerWithOptions(ClaudeOptions{DisableMCP: false})
+}
+
+// NewClaudeRunnerWithOptions returns a ClaudeRunner configured with opts.
+// Setting DisableMCP adds --strict-mcp-config so Claude ignores ambient MCP servers.
+func NewClaudeRunnerWithOptions(opts ClaudeOptions) *ClaudeRunner {
+	return &ClaudeRunner{
+		binary:     claudeBinary,
+		disableMCP: opts.DisableMCP,
+	}
 }
 
 func (r *ClaudeRunner) label(file prompt.File) string {
@@ -83,6 +98,9 @@ func (r *ClaudeRunner) RunInteractive(
 		"--verbose",
 		"--permission-prompts", "host",
 	}
+	if r.disableMCP {
+		args = append(args, "--strict-mcp-config")
+	}
 
 	stderr := limitedBuffer{
 		buf:   bytes.Buffer{},
@@ -93,7 +111,7 @@ func (r *ClaudeRunner) RunInteractive(
 	var sawResultErr bool
 	var deniedNonInteractive string
 
-	runErr := runInteractiveProcess(ctx, r.binary, args, r.label(file), prEnv(pr), &stderr,
+	runErr := runInteractiveProcess(ctx, r.binary, args, r.label(file), prEnv(ctx, pr), &stderr,
 		func(ctx context.Context, stdin io.WriteCloser, stdout io.Reader) error {
 			initMsg := claudeUserInput{
 				Type: "user",

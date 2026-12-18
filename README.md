@@ -12,6 +12,7 @@ go run . --demo
 
 ## Features
 
+- **Cloud Linux server mode (`docs/CLOUD_SETUP.md`)** — authenticates with a **GitHub App** (`GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`) instead of a personal account, manages bare git mirrors and isolated per-run detached worktrees (`REPOS_DIR`) with startup orphan cleanup, isolates subprocess environment variables so daemon secrets (`DATABASE_URL`, `GITHUB_*`, `LINEAR_*`, `SLACK_*`) never leak into CLI subprocesses, disables ambient MCP servers in Claude (`DISABLE_MCP=true` → `--strict-mcp-config`), serves a loopback-only credential-injecting mirror API (`proxy/`) for scoped GitHub reads/PR reviews, read-only Linear GraphQL, and read-only DM-filtered Slack Web API + file downloads, and delivers review alerts to Slack (`SLACK_BOT_TOKEN` + `SLACK_NOTIFY_CHANNEL`).
 - **GitHub PR readiness trigger** — baselines open PRs on startup, then queues newly opened non-draft PRs and draft → ready transitions using conditional `ETag` (`304 Not Modified`) polling.
 - **Multi-CLI weighted routing** — supports `agy` (`gemini-4-neon-xhigh`), `claude` (`claude-opus-5-5`, `xhigh`), and `codex` (`gpt-6.3-astra`, `xhigh`) behind a single `loop.Runner` interface.
 - **Startup preflight & auto re-proportionalization** — concurrently checks which configured CLIs are available on `PATH` (crashing if zero are available, re-proportionalizing weights via GCD for the remaining CLIs) and verifies `gh` authentication + repository access before opening the TUI.
@@ -40,7 +41,7 @@ Each run reads your prompt file fresh from disk and prefixes it with:
 The PR number is <PR>. You're running in the `<mode>` mode. <prompt file contents>
 ```
 
-Write `{{repo}}` in the prompt file wherever you need the repository name. Each run replaces it with the pull request's `owner/repo`, so one prompt file works for every repository in `GITHUB_REPOS`.
+Write `{{repo}}` and `{{pr}}` in the prompt file wherever you need the repository slug or pull request number. Each run replaces them with the pull request's `owner/repo` and integer number, so one prompt file works for every repository in `GITHUB_REPOS`.
 
 ### Two prompts per pull request
 
@@ -62,11 +63,13 @@ Both runs work on the same pull request at the same time, so have each prompt as
 
 ## Setup
 
+> **Deploying on a headless Linux server?** Follow the full zero-to-running guide in [docs/CLOUD_SETUP.md](docs/CLOUD_SETUP.md) (GitHub App, loopback mirror API proxy for GitHub/Linear/Slack, managed bare git worktrees, Slack alerts, and `deploy/reviewer-bot.service` systemd unit).
+
 1. **Copy the example env and prompt files** (both `.env` and custom `prompts/*.md` files are gitignored):
 
    ```bash
    cp .env.example .env
-   cp prompts/review.example.md prompts/claude.md
+   cp prompts/review.cloud.example.md prompts/claude.md
    ```
 
 2. **Configure `.env`** (all seven core variables are required; startup probes Postgres, runs embedded goose migrations, and fails fast naming any missing or invalid value):

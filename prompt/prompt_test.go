@@ -36,7 +36,7 @@ func TestRenderFillsInRepo(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "review.md")
-	text := "Review the PR in `{{repo}}`.\ngh api repos/{{repo}}/pulls/<PR>/reviews\nLeave ${{ github.sha }} alone.\n"
+	text := "Review the PR in `{{repo}}` (#{{pr}}).\ngh api repos/{{repo}}/pulls/{{pr}}/reviews\nLeave ${{ github.sha }} alone.\n"
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatalf("write prompt file: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestRenderFillsInRepo(t *testing.T) {
 			t.Fatalf("Render: %v", err)
 		}
 		want := "The PR number is 7. You're running in the `claude -p` mode. " +
-			"Review the PR in `" + slug + "`.\ngh api repos/" + slug + "/pulls/<PR>/reviews\nLeave ${{ github.sha }} alone."
+			"Review the PR in `" + slug + "` (#7).\ngh api repos/" + slug + "/pulls/7/reviews\nLeave ${{ github.sha }} alone."
 		if got != want {
 			t.Errorf("prompt for %s = %q, want %q", slug, got, want)
 		}

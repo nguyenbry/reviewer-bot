@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
@@ -95,6 +98,42 @@ func selectAvailableRunners(
 		return nil, skipped, fmt.Errorf("build weighted router: %w", err)
 	}
 	return router, skipped, nil
+}
+
+// checkGitHubTokenAccess verifies that a GitHub token can read every
+// configured repository over HTTPS without requiring the gh CLI binary.
+func checkGitHubTokenAccess(ctx context.Context, token string, repos []trigger.Repo) error {
+	client := &http.Client{Timeout: ghPreflightTimeout}
+	for _, repo := range repos {
+		endpoint := fmt.Sprintf(
+			"https://api.github.com/repos/%s/%s",
+			url.PathEscape(repo.Owner()),
+			url.PathEscape(repo.Name()),
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return fmt.Errorf("%w: repo %s: %w", errGHPreflight, repo.FullName(), err)
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("User-Agent", "reviewer-bot")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("%w: repo %s: %w", errGHPreflight, repo.FullName(), err)
+		}
+		status := resp.StatusCode
+		var body []byte
+		if status != http.StatusOK {
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, ghPreflightMaxErrByte))
+		}
+		_ = resp.Body.Close()
+		if status != http.StatusOK {
+			return fmt.Errorf("%w: repo %s returned status %d: %s", errGHPreflight, repo.FullName(), status, oneLine(strings.TrimSpace(string(body))))
+		}
+	}
+	return nil
 }
 
 // checkGHAccess verifies that the gh CLI is installed, authenticated for the

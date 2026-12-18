@@ -22,24 +22,47 @@ const (
 var (
 	errMissingEnvVar      = errors.New("required environment variable is missing")
 	errInvalidEnvInt      = errors.New("must be a positive integer")
+	errInvalidEnvBool     = errors.New("must be true or false")
 	errInvalidWeightEnv   = errors.New("must be a non-negative integer")
 	errInvalidDatabaseURL = errors.New("must be a valid postgres:// or postgresql:// URL")
 	errAllModelsDisabled  = errors.New("at least one model weight must be positive")
+	errPartialLinearOAuth = errors.New("LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET must both be set together")
+	errSlackNotifyNoToken = errors.New("SLACK_NOTIFY_CHANNEL requires SLACK_BOT_TOKEN")
 )
 
 type appConfig struct {
-	databaseURL    string
-	githubToken    string
-	repos          []trigger.Repo
-	pollInterval   time.Duration
-	maxConcurrency int
-	taskTimeout    time.Duration
-	promptFiles    []string
-	agyWeight      int
-	claudeWeight   int
-	codexWeight    int
-	palette        palette
-	notifications  notify.Mode
+	databaseURL             string
+	githubToken             string
+	githubAppID             string
+	githubAppInstallationID string
+	githubAppPrivateKeyPath string
+	githubAppPrivateKey     string
+	repos                   []trigger.Repo
+	reposDir                string
+	disableMCP              bool
+	linearAPIKey            string
+	linearClientID          string
+	linearClientSecret      string
+	slackUserToken          string
+	slackBotToken           string
+	slackNotifyChannel      string
+	slackAllowDMs           bool
+	pollInterval            time.Duration
+	maxConcurrency          int
+	taskTimeout             time.Duration
+	promptFiles             []string
+	agyWeight               int
+	claudeWeight            int
+	codexWeight             int
+	palette                 palette
+	notifications           notify.Mode
+}
+
+func (c appConfig) useGitHubApp() bool {
+	return c.githubAppID != "" ||
+		c.githubAppInstallationID != "" ||
+		c.githubAppPrivateKeyPath != "" ||
+		c.githubAppPrivateKey != ""
 }
 
 func loadConfig(getenv func(string) string) (appConfig, error) {
@@ -50,9 +73,28 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		errs = append(errs, err)
 	}
 
-	token, err := requireEnv(getenv, "GITHUB_TOKEN")
-	if err != nil {
-		errs = append(errs, err)
+	githubAppID := strings.TrimSpace(getenv("GITHUB_APP_ID"))
+	githubAppInstallationID := strings.TrimSpace(getenv("GITHUB_APP_INSTALLATION_ID"))
+	githubAppPrivateKeyPath := strings.TrimSpace(getenv("GITHUB_APP_PRIVATE_KEY_PATH"))
+	githubAppPrivateKey := strings.TrimSpace(getenv("GITHUB_APP_PRIVATE_KEY"))
+	token := strings.TrimSpace(getenv("GITHUB_TOKEN"))
+
+	anyAppVar := githubAppID != "" ||
+		githubAppInstallationID != "" ||
+		githubAppPrivateKeyPath != "" ||
+		githubAppPrivateKey != ""
+	if anyAppVar {
+		if githubAppID == "" {
+			errs = append(errs, fmt.Errorf("GITHUB_APP_ID: %w", errMissingEnvVar))
+		}
+		if githubAppInstallationID == "" {
+			errs = append(errs, fmt.Errorf("GITHUB_APP_INSTALLATION_ID: %w", errMissingEnvVar))
+		}
+		if githubAppPrivateKeyPath == "" && githubAppPrivateKey == "" {
+			errs = append(errs, fmt.Errorf("GITHUB_APP_PRIVATE_KEY_PATH (or GITHUB_APP_PRIVATE_KEY): %w", errMissingEnvVar))
+		}
+	} else if token == "" {
+		errs = append(errs, fmt.Errorf("GITHUB_TOKEN (or GITHUB_APP_ID + GITHUB_APP_INSTALLATION_ID + GITHUB_APP_PRIVATE_KEY_PATH): %w", errMissingEnvVar))
 	}
 
 	var repos []trigger.Repo
@@ -118,6 +160,30 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 		errs = append(errs, errAllModelsDisabled)
 	}
 
+	reposDir := strings.TrimSpace(getenv("REPOS_DIR"))
+	disableMCP, err := optionalBoolEnv(getenv, "DISABLE_MCP", true)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	linearAPIKey := strings.TrimSpace(getenv("LINEAR_API_KEY"))
+	linearClientID := strings.TrimSpace(getenv("LINEAR_CLIENT_ID"))
+	linearClientSecret := strings.TrimSpace(getenv("LINEAR_CLIENT_SECRET"))
+	if (linearClientID == "") != (linearClientSecret == "") {
+		errs = append(errs, errPartialLinearOAuth)
+	}
+
+	slackUserToken := strings.TrimSpace(getenv("SLACK_USER_TOKEN"))
+	slackBotToken := strings.TrimSpace(getenv("SLACK_BOT_TOKEN"))
+	slackNotifyChannel := strings.TrimSpace(getenv("SLACK_NOTIFY_CHANNEL"))
+	if slackNotifyChannel != "" && slackBotToken == "" {
+		errs = append(errs, errSlackNotifyNoToken)
+	}
+	slackAllowDMs, err := optionalBoolEnv(getenv, "SLACK_ALLOW_DMS", false)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	theme, err := paletteNamed(strings.TrimSpace(getenv("THEME")))
 	if err != nil {
 		errs = append(errs, fmt.Errorf("THEME: %w", err))
@@ -133,18 +199,31 @@ func loadConfig(getenv func(string) string) (appConfig, error) {
 	}
 
 	return appConfig{
-		databaseURL:    databaseURL,
-		githubToken:    token,
-		repos:          repos,
-		pollInterval:   time.Duration(pollSecs) * time.Second,
-		maxConcurrency: maxConcur,
-		taskTimeout:    time.Duration(timeoutSecs) * time.Second,
-		promptFiles:    promptFiles,
-		agyWeight:      agyWeight,
-		claudeWeight:   claudeWeight,
-		codexWeight:    codexWeight,
-		palette:        theme,
-		notifications:  notifMode,
+		databaseURL:             databaseURL,
+		githubToken:             token,
+		githubAppID:             githubAppID,
+		githubAppInstallationID: githubAppInstallationID,
+		githubAppPrivateKeyPath: githubAppPrivateKeyPath,
+		githubAppPrivateKey:     githubAppPrivateKey,
+		repos:                   repos,
+		reposDir:                reposDir,
+		disableMCP:              disableMCP,
+		linearAPIKey:            linearAPIKey,
+		linearClientID:          linearClientID,
+		linearClientSecret:      linearClientSecret,
+		slackUserToken:          slackUserToken,
+		slackBotToken:           slackBotToken,
+		slackNotifyChannel:      slackNotifyChannel,
+		slackAllowDMs:           slackAllowDMs,
+		pollInterval:            time.Duration(pollSecs) * time.Second,
+		maxConcurrency:          maxConcur,
+		taskTimeout:             time.Duration(timeoutSecs) * time.Second,
+		promptFiles:             promptFiles,
+		agyWeight:               agyWeight,
+		claudeWeight:            claudeWeight,
+		codexWeight:             codexWeight,
+		palette:                 theme,
+		notifications:           notifMode,
 	}, nil
 }
 
@@ -207,4 +286,18 @@ func optionalNonNegativeIntEnv(getenv func(string) string, key string, fallback 
 		return 0, fmt.Errorf("%s=%q: %w", key, raw, errInvalidWeightEnv)
 	}
 	return val, nil
+}
+
+func optionalBoolEnv(getenv func(string) string, key string, fallback bool) (bool, error) {
+	raw := strings.ToLower(strings.TrimSpace(getenv(key)))
+	switch raw {
+	case "":
+		return fallback, nil
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s=%q: %w", key, raw, errInvalidEnvBool)
+	}
 }

@@ -49,6 +49,46 @@ func TestLoadConfigValid(t *testing.T) {
 			cfg.agyWeight, cfg.claudeWeight, cfg.codexWeight,
 			defaultAgyWeight, defaultClaudeWeight, defaultCodexWeight)
 	}
+	if !cfg.disableMCP {
+		t.Fatal("disableMCP = false, want default true on cloud-server")
+	}
+	if cfg.slackAllowDMs {
+		t.Fatal("slackAllowDMs = true, want default false")
+	}
+}
+
+func TestLoadConfigGitHubAppAndCloudOptions(t *testing.T) {
+	t.Parallel()
+
+	env := fullTestEnv()
+	delete(env, "GITHUB_TOKEN")
+	env["GITHUB_APP_ID"] = "123456"
+	env["GITHUB_APP_INSTALLATION_ID"] = "987654"
+	env["GITHUB_APP_PRIVATE_KEY_PATH"] = "/etc/reviewer-bot/github-app.pem"
+	env["REPOS_DIR"] = "/var/lib/reviewer-bot/repos"
+	env["DISABLE_MCP"] = "false"
+	env["LINEAR_API_KEY"] = "lin_api_test"
+	env["SLACK_USER_TOKEN"] = "xoxp-test"
+	env["SLACK_BOT_TOKEN"] = "xoxb-test"
+	env["SLACK_NOTIFY_CHANNEL"] = "C012345"
+	env["SLACK_ALLOW_DMS"] = "true"
+	env["AGY_WEIGHT"] = "0"
+	env["CLAUDE_WEIGHT"] = "1"
+	env["CODEX_WEIGHT"] = "0"
+
+	cfg, err := loadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("loadConfig() error = %v", err)
+	}
+	if !cfg.useGitHubApp() || cfg.githubAppID != "123456" || cfg.githubAppInstallationID != "987654" {
+		t.Fatalf("unexpected github app config: %+v", cfg)
+	}
+	if cfg.reposDir != "/var/lib/reviewer-bot/repos" || cfg.disableMCP || !cfg.slackAllowDMs {
+		t.Fatalf("unexpected cloud options: reposDir=%q disableMCP=%v slackAllowDMs=%v", cfg.reposDir, cfg.disableMCP, cfg.slackAllowDMs)
+	}
+	if cfg.linearAPIKey != "lin_api_test" || cfg.slackNotifyChannel != "C012345" {
+		t.Fatalf("unexpected integration options: linear=%q slackCh=%q", cfg.linearAPIKey, cfg.slackNotifyChannel)
+	}
 }
 
 func TestLoadConfigSecondPromptFileIsOptional(t *testing.T) {
@@ -248,6 +288,31 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 				"CODEX_WEIGHT":  "0",
 			},
 			want: errAllModelsDisabled,
+		},
+		{
+			name:  "partial github app config",
+			patch: map[string]string{"GITHUB_APP_ID": "123"},
+			want:  errMissingEnvVar,
+		},
+		{
+			name:  "partial linear oauth config",
+			patch: map[string]string{"LINEAR_CLIENT_ID": "cid"},
+			want:  errPartialLinearOAuth,
+		},
+		{
+			name:  "slack notify channel without bot token",
+			patch: map[string]string{"SLACK_NOTIFY_CHANNEL": "C123"},
+			want:  errSlackNotifyNoToken,
+		},
+		{
+			name:  "invalid bool for DISABLE_MCP",
+			patch: map[string]string{"DISABLE_MCP": "maybe"},
+			want:  errInvalidEnvBool,
+		},
+		{
+			name:  "invalid bool for SLACK_ALLOW_DMS",
+			patch: map[string]string{"SLACK_ALLOW_DMS": "sometimes"},
+			want:  errInvalidEnvBool,
 		},
 	}
 

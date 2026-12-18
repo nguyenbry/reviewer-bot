@@ -327,3 +327,33 @@ func NotifyProcessStarted(ctx context.Context, info ProcessInfo) {
 		fn(info)
 	}
 }
+
+// RunEnvironment specifies an optional isolated working directory and extra
+// per-run environment variables (such as loopback proxy credentials) attached
+// to a single review execution context.
+type RunEnvironment struct {
+	Dir      string
+	ExtraEnv []string
+}
+
+type runEnvKey struct{}
+
+// WithRunEnvironment attaches env to ctx so task runners execute their child
+// process inside env.Dir with env.ExtraEnv appended to the sanitized base env.
+func WithRunEnvironment(ctx context.Context, env RunEnvironment) context.Context {
+	cloned := RunEnvironment{
+		Dir:      env.Dir,
+		ExtraEnv: slices.Clone(env.ExtraEnv),
+	}
+	return context.WithValue(ctx, runEnvKey{}, cloned)
+}
+
+// RunEnvironmentFromContext returns the RunEnvironment attached to ctx, if any.
+func RunEnvironmentFromContext(ctx context.Context) (RunEnvironment, bool) {
+	env, ok := ctx.Value(runEnvKey{}).(RunEnvironment)
+	if !ok {
+		return RunEnvironment{}, false
+	}
+	env.ExtraEnv = slices.Clone(env.ExtraEnv)
+	return env, true
+}

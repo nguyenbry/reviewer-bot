@@ -1,6 +1,7 @@
 package trigger
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,10 +115,11 @@ func TestPollerBaselineAndTransitions(t *testing.T) {
 		t.Fatalf("ParseRepo: %v", err)
 	}
 	poller, err := NewPoller(Config{
-		Token:      "secret-pat",
-		Repos:      []Repo{repo},
-		BaseURL:    srv.URL,
-		HTTPClient: srv.Client(),
+		Token:         "secret-pat",
+		TokenProvider: nil,
+		Repos:         []Repo{repo},
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewPoller: %v", err)
@@ -196,10 +198,11 @@ func TestPollerFailedBaselineRetriesCleanly(t *testing.T) {
 
 	repo, _ := ParseRepo("acme/app")
 	poller, err := NewPoller(Config{
-		Token:      "bad-pat",
-		Repos:      []Repo{repo},
-		BaseURL:    srv.URL,
-		HTTPClient: srv.Client(),
+		Token:         "bad-pat",
+		TokenProvider: nil,
+		Repos:         []Repo{repo},
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewPoller: %v", err)
@@ -246,10 +249,11 @@ func TestPollerPaginationAndUntrustedLink(t *testing.T) {
 
 	repo, _ := ParseRepo("acme/app")
 	poller, err := NewPoller(Config{
-		Token:      "pat",
-		Repos:      []Repo{repo},
-		BaseURL:    srv.URL,
-		HTTPClient: srv.Client(),
+		Token:         "pat",
+		TokenProvider: nil,
+		Repos:         []Repo{repo},
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewPoller: %v", err)
@@ -324,10 +328,11 @@ func TestPollerListPageSortsDescendingPaginatesAndPreservesPollState(t *testing.
 	}
 
 	poller, err := NewPoller(Config{
-		Token:      "pat",
-		Repos:      []Repo{alpha, beta},
-		BaseURL:    srv.URL,
-		HTTPClient: srv.Client(),
+		Token:         "pat",
+		TokenProvider: nil,
+		Repos:         []Repo{alpha, beta},
+		BaseURL:       srv.URL,
+		HTTPClient:    srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewPoller: %v", err)
@@ -405,5 +410,41 @@ func TestPullRequestTitleAuthorAndURL(t *testing.T) {
 	// So do logins, since the API can be any server.
 	if got := pr.WithAuthor(" maya\x1b[2J\n").Author(); got != "maya [2J" {
 		t.Errorf("Author() = %q, want control characters turned into spaces", got)
+	}
+}
+
+func TestPollerUsesDynamicTokenProvider(t *testing.T) {
+	t.Parallel()
+
+	var seenTokens []string
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenTokens = append(seenTokens, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(srv.Close)
+
+	repo, _ := ParseRepo("acme/app")
+	poller, err := NewPoller(Config{
+		Token: "",
+		TokenProvider: func(context.Context) (string, error) {
+			return fmt.Sprintf("ghs_dynamic_%d", calls.Add(1)), nil
+		},
+		Repos:      []Repo{repo},
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+	if _, err := poller.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll 1: %v", err)
+	}
+	if _, err := poller.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll 2: %v", err)
+	}
+	if len(seenTokens) != 2 || seenTokens[0] != "Bearer ghs_dynamic_1" || seenTokens[1] != "Bearer ghs_dynamic_2" {
+		t.Fatalf("seen Authorization headers = %q, want dynamic tokens", seenTokens)
 	}
 }

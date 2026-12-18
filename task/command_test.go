@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nguyenbry/reviewer-bot/loop"
 	"github.com/nguyenbry/reviewer-bot/prompt"
 	"github.com/nguyenbry/reviewer-bot/trigger"
 )
@@ -231,7 +232,7 @@ func TestCommandRunnerCancelKillsDetachedProcessTreeAndPropagatesCause(t *testin
 	ready := make(chan struct{}, 1)
 	done := make(chan error, 1)
 	env := append(
-		prEnv(testPR(t)),
+		prEnv(ctx, testPR(t)),
 		"REVIEW_BOT_TEST_HELPER=detached-parent",
 		"REVIEW_BOT_PIDS_FILE="+pidFile,
 	)
@@ -386,5 +387,65 @@ func TestKillVerifiedProcessTreeRefusesMismatchedStartTimeAndKillsMatchingProces
 	_ = cmd.Wait()
 	if ProcessMatches(pid, startTime) {
 		t.Fatalf("process %d still matched after KillVerifiedProcessTree", pid)
+	}
+}
+
+func TestSanitizedEnvIsolatesDaemonSecretsAndAppliesRunEnvironment(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://secret@db/prod")
+	t.Setenv("GITHUB_TOKEN", "ghp_super_secret")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY", "-----BEGIN RSA PRIVATE KEY-----")
+	t.Setenv("LINEAR_API_KEY", "lin_api_secret")
+	t.Setenv("SLACK_USER_TOKEN", "xoxp_secret")
+	t.Setenv("SLACK_BOT_TOKEN", "xoxb_secret")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-allowed")
+
+	workDir := t.TempDir()
+	ctx := loop.WithRunEnvironment(t.Context(), loop.RunEnvironment{
+		Dir: workDir,
+		ExtraEnv: []string{
+			"REVIEW_BOT_PROXY_URL=http://127.0.0.1:43210",
+			"REVIEW_BOT_PROXY_TOKEN=ephemeral.tok",
+		},
+	})
+
+	runner, err := NewCommandRunner("sh", "-c", "pwd; env")
+	if err != nil {
+		t.Fatalf("NewCommandRunner: %v", err)
+	}
+	var lines []string
+	if err := runner.Run(ctx, testPR(t), testPrompt(t, "Review"), func(line string) {
+		lines = append(lines, line)
+	}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	gotDir, _ := filepath.EvalSymlinks(lines[0])
+	wantDir, _ := filepath.EvalSymlinks(workDir)
+	if gotDir != wantDir {
+		t.Fatalf("subprocess pwd = %q, want %q", gotDir, wantDir)
+	}
+	joined := strings.Join(lines[1:], "\n")
+	for _, secret := range []string{
+		"DATABASE_URL=",
+		"GITHUB_TOKEN=",
+		"GITHUB_APP_PRIVATE_KEY=",
+		"LINEAR_API_KEY=",
+		"SLACK_USER_TOKEN=",
+		"SLACK_BOT_TOKEN=",
+	} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("secret %q leaked into subprocess env!", secret)
+		}
+	}
+	for _, want := range []string{
+		"ANTHROPIC_API_KEY=sk-ant-allowed",
+		"REVIEW_BOT_REPO=acme/app",
+		"REVIEW_BOT_PR_NUMBER=7",
+		"REVIEW_BOT_PROXY_URL=http://127.0.0.1:43210",
+		"REVIEW_BOT_PROXY_TOKEN=ephemeral.tok",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q in subprocess env", want)
+		}
 	}
 }

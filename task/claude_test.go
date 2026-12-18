@@ -345,3 +345,28 @@ func TestClaudeRunnerHandlesBidirectionalControlRequests(t *testing.T) {
 		t.Fatalf("recorded control responses = %s", text)
 	}
 }
+
+func TestClaudeRunnerDisableMCPPassesStrictMCPConfig(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args.txt")
+	fakeClaude := filepath.Join(dir, "fake-claude.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nhead -n 1 > /dev/null\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	runner := NewClaudeRunnerWithOptions(ClaudeOptions{DisableMCP: true})
+	runner.binary = fakeClaude
+	if err := runner.Run(t.Context(), testPR(t), testPrompt(t, "Review"), nil); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args: %v", err)
+	}
+	if !slices.Contains(strings.Split(strings.TrimSpace(string(raw)), "\n"), "--strict-mcp-config") {
+		t.Fatalf("argv = %q, want --strict-mcp-config", string(raw))
+	}
+}
